@@ -64,6 +64,8 @@ static int32_t value_noise(int32_t x, int32_t z, int32_t cell, int32_t seed) {
 /* Terrain height                                                           */
 /* ------------------------------------------------------------------------ */
 
+static int32_t lift_town(int32_t x, int32_t z, int32_t h);
+
 /* Authored "anchor bumps" at canonical anchors.  dx/dz are in atlas points
  * (0..100), heights in world units.  Negative anchors dig basins (the
  * Mirrormere lake, the Mournlands depression). */
