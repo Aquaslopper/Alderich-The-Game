@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<iso_project image_name="alderich.bin" cue_sheet="alderich.cue" no_xa="0">
+    <track type="data">
+        <identifiers
+            system        = "PLAYSTATION"
+            application   = "ALDERICH"
+            volume        = "ALDERICH_PSX"
+            publisher     = "CIRCLE_OF_SPHERES"
+        />
+        <directory_tree>
+            <file name="SYSTEM.CNF" type="data" source="system.cnf"/>
+            <file name="ALDERICH.EXE" type="data" source="alderich.exe"/>
+        </directory_tree>
+    </track>
+</iso_project>
