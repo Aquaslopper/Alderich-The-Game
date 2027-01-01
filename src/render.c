@@ -201,9 +201,17 @@ static char area_banner[48];
 static const int32_t texture_vram_x[3] = { 320, 384, 448 };
 static uint16_t texture_tpage[4];
 static uint16_t texture_clut[4];
-static uint16_t hero_tpage;
+
+/* 4-bit atlas pages.  Every page is 256x256 texels = 64 VRAM words wide and
+ * lives in the right half of VRAM (x = 512..959, y = 0..255), one page per
+ * 64-word column; the hero and the Hollow Sentinel each need two pages at the
+ * doubled 64x128 / 80x128 frame size.  All pages of one sheet share a single
+ * 16-entry CLUT on the y = 256 row, so colours cannot drift between frames
+ * that live on different pages.  Layouts come from src/generated/*_atlas.h. */
+#define ATLAS_PAGE_STRIDE ALD_HERO_PAGE_STRIDE
+static uint16_t hero_tpage[ALD_HERO_PAGES];
 static uint16_t hero_clut;
-static uint16_t enemy_tpage;
+static uint16_t enemy_tpage[ALD_ENEMY_PAGES];
 static uint16_t enemy_clut;
 static uint16_t env_tpage;
 static uint16_t env_clut;
@@ -467,19 +475,27 @@ static void build_texture(int32_t kind) {
     }
 }
 
-/* Uploads one 4-bit atlas page (64 VRAM words wide) and its 16-entry CLUT,
- * then returns the tpage and CLUT ids used by polygons.  Both rects are
- * LoadImage-ed synchronously so the next upload can reuse the scratch state. */
+/* Uploads every page of one 4-bit atlas (each ATLAS_PAGE_STRIDE VRAM words
+ * wide, stacked left to right in the unused right half of VRAM) plus the one
+ * 16-entry CLUT all of its pages share, then fills in the tpage array and the
+ * CLUT id used by polygons.  LoadImage is drained synchronously, so the next
+ * upload can reuse the scratch rect. */
 static void upload_atlas(
-    const uint16_t *words, int32_t vram_x, int32_t height,
-    const uint16_t *clut, int32_t clut_x, int32_t clut_y, int32_t clut_count,
-    uint16_t *tpage, uint16_t *clut_id
+    const uint16_t *const *pages, int32_t page_count, int32_t vram_x,
+    int32_t height, const uint16_t *clut, int32_t clut_x, int32_t clut_y,
+    int32_t clut_count, uint16_t *tpage, uint16_t *clut_id
 ) {
     RECT rect;
-    setRECT(&rect, vram_x, 0, 64, height);
-    LoadImage(&rect, (const uint32_t *)words);
-    DrawSync(0);
-    *tpage = getTPage(0, 0, vram_x, 0);
+    int32_t i;
+
+    for (i = 0; i < page_count; ++i) {
+        int32_t page_x = vram_x + i * ATLAS_PAGE_STRIDE;
+        setRECT(&rect, page_x, 0, ATLAS_PAGE_STRIDE, height);
+        LoadImage(&rect, (const uint32_t *)pages[i]);
+        DrawSync(0);
+        /* 4-bit page (tp = 0); u 0..255 runs across this page's 64 words. */
+        tpage[i] = getTPage(0, 0, page_x, 0);
+    }
     setRECT(&rect, clut_x, clut_y, clut_count, 1);
     LoadImage(&rect, (const uint32_t *)clut);
     DrawSync(0);
@@ -487,6 +503,7 @@ static void upload_atlas(
 }
 
 static void upload_textures(void) {
+    const uint16_t *single[1];
     int32_t i;
     RECT rect;
     for (i = 0; i < 3; ++i) {
@@ -497,22 +514,26 @@ static void upload_textures(void) {
         DrawSync(0);
     }
 
-    /* Five 256x256 4-bit atlas pages (tp = 0), each 64 VRAM words wide at
-     * y = 0, with 16-entry CLUTs on the row at y = 256.  Layout and sizes
-     * are in src/generated/*_atlas.h; tools/build_atlases.py owns them. */
-    upload_atlas(ald_hero_atlas, ALD_HERO_VRAM_X, ALD_HERO_ATLAS_H,
-        ald_hero_clut, ALD_HERO_CLUT_X, ALD_HERO_CLUT_Y, ALD_HERO_CLUT_COUNT,
-        &hero_tpage, &hero_clut);
-    upload_atlas(ald_enemy_atlas, ALD_ENEMY_VRAM_X, ALD_ENEMY_ATLAS_H,
-        ald_enemy_clut, ALD_ENEMY_CLUT_X, ALD_ENEMY_CLUT_Y, ALD_ENEMY_CLUT_COUNT,
-        &enemy_tpage, &enemy_clut);
-    upload_atlas(ald_environment_atlas, ALD_ENVIRONMENT_VRAM_X, ALD_ENVIRONMENT_ATLAS_H,
+    /* Seven 256x256 4-bit atlas pages (tp = 0), each 64 VRAM words wide at
+     * y = 0, with 16-entry CLUTs on the row at y = 256.  The hero and the
+     * Hollow Sentinel own two pages each; page/CLUT coordinates and frame
+     * tables are in src/generated/*_atlas.h, owned by tools/build_atlases.py. */
+    upload_atlas(ald_hero_pages, ALD_HERO_PAGES, ALD_HERO_VRAM_X,
+        ALD_HERO_ATLAS_H, ald_hero_clut, ALD_HERO_CLUT_X, ALD_HERO_CLUT_Y,
+        ALD_HERO_CLUT_COUNT, hero_tpage, &hero_clut);
+    upload_atlas(ald_enemy_pages, ALD_ENEMY_PAGES, ALD_ENEMY_VRAM_X,
+        ALD_ENEMY_ATLAS_H, ald_enemy_clut, ALD_ENEMY_CLUT_X, ALD_ENEMY_CLUT_Y,
+        ALD_ENEMY_CLUT_COUNT, enemy_tpage, &enemy_clut);
+    single[0] = ald_environment_atlas;
+    upload_atlas(single, 1, ALD_ENVIRONMENT_VRAM_X, ALD_ENVIRONMENT_ATLAS_H,
         ald_environment_clut, ALD_ENVIRONMENT_CLUT_X, ALD_ENVIRONMENT_CLUT_Y,
         ALD_ENVIRONMENT_CLUT_COUNT, &env_tpage, &env_clut);
-    upload_atlas(ald_fx_atlas, ALD_FX_VRAM_X, ALD_FX_ATLAS_H,
+    single[0] = ald_fx_atlas;
+    upload_atlas(single, 1, ALD_FX_VRAM_X, ALD_FX_ATLAS_H,
         ald_fx_clut, ALD_FX_CLUT_X, ALD_FX_CLUT_Y, ALD_FX_CLUT_COUNT,
         &fx_tpage, &fx_clut);
-    upload_atlas(ald_ui_atlas, ALD_UI_VRAM_X, ALD_UI_ATLAS_H,
+    single[0] = ald_ui_atlas;
+    upload_atlas(single, 1, ALD_UI_VRAM_X, ALD_UI_ATLAS_H,
         ald_ui_clut, ALD_UI_CLUT_X, ALD_UI_CLUT_Y, ALD_UI_CLUT_COUNT,
         &ui_tpage, &ui_clut);
     /* Static courtyard stonework samples the environment page. */
@@ -1351,7 +1372,7 @@ static void make_view_matrix(const RenderView *view, MATRIX *mv) {
 static SVECTOR floor_grid_verts[FLOOR_VERT_COUNT];
 static MeshStyle floor_tile_styles[FLOOR_TILE_COUNT];
 static uint8_t floor_tile_shades[FLOOR_TILE_COUNT];
-static uint8_t floor_tile_uv_u[FLOOR_TILE_COUNT];
+static uint8_t floor_tile_cell[FLOOR_TILE_COUNT];    /* environment column */
 static uint32_t floor_sxy[FLOOR_VERT_COUNT];
 static int32_t floor_sz[FLOOR_VERT_COUNT];
 
@@ -1377,8 +1398,12 @@ static void build_floor_grid(void) {
                 MAT_COBBLE, tone, tone, tone + 4, 0, BIAS_FLOOR
             );
             floor_tile_shades[tile] = (uint8_t)shade;
-            /* Alternate the two environment flagstone cells (row 0). */
-            floor_tile_uv_u[tile] = (uint8_t)(((i ^ j) & 1) ? 64 : 0);
+            /* Alternate the two flagstone cells of the environment floor row.
+             * The cell INDEX is baked here; emit_floor_tile turns it into the
+             * exact sub-tile UV bounds. */
+            floor_tile_cell[tile] = (uint8_t)(((i ^ j) & 1) ?
+                ALD_ENVIRONMENT_COL_FLAGSTONE_B :
+                ALD_ENVIRONMENT_COL_FLAGSTONE_A);
         }
     }
 }
@@ -1387,10 +1412,18 @@ static void build_floor_grid(void) {
  * order.  Corners are named by grid indices -- v00 = (i,j), v10 = (i+1,j),
  * v01 = (i,j+1), v11 = (i+1,j+1) -- and are written to the primitive in
  * Z-order (v00, v10, v01, v11), NOT perimeter order (v00, v10, v11, v01),
- * which would twist the tile into a bow-tie.  UVs follow the same Z-order:
- * (0,0), (63,0), (0,63), (63,63) -- u runs along grid i and v along grid j,
- * all local to the 64x64 environment flagstone cell (never i*64/j*64, which would read
- * past the page at u,v >= 64).
+ * which would twist the tile into a bow-tie.  UVs follow the same Z-order --
+ * TL, TR, BL, BR -- and are the EXACT sub-tile bounds of the flagstone cell
+ * inside the 64x64 environment cell:
+ *
+ *     TL (u0, v0)      TR (u1, v0)
+ *     BL (u0, v1)      BR (u1, v1)
+ *
+ * with (u0, v0) = (CELL_U(col), CELL_V(row)) and (u1, v1) =
+ * (u0 + CELL_W - 1, v0 + CELL_H - 1).  u runs along grid i and v along grid
+ * j, the quad samples every texel of the cell exactly once (no i*64 stride
+ * that would run past the page) and the corners are never swapped a second
+ * time, so there is zero shear and zero stretching.
  *
  * This path is deliberately separate from emit_quad(): mesh faces arrive
  * in perimeter order and are swapped there at emission, while floor
@@ -1403,10 +1436,15 @@ static void build_floor_grid(void) {
 static int32_t emit_floor_tile(
     const MeshStyle *style, const uint32_t *sxy, const int32_t *sz,
     int32_t v00, int32_t v10, int32_t v01, int32_t v11, int32_t shade,
-    int32_t uv_u
+    int32_t cell_col
 ) {
     ScreenQuad bounds;
     POLY_FT4 *poly;
+    /* Exact sub-tile bounds of this flagstone cell (see above). */
+    int32_t u0 = ALD_ENVIRONMENT_CELL_U(cell_col);
+    int32_t v0 = ALD_ENVIRONMENT_CELL_V(ALD_ENVIRONMENT_ROW_FLOOR);
+    int32_t u1 = u0 + ALD_ENVIRONMENT_CELL_W - 1;
+    int32_t v1 = v0 + ALD_ENVIRONMENT_CELL_H - 1;
     int32_t x00 = (int16_t)(sxy[v00] & 0xFFFF);
     int32_t y00 = (int16_t)(sxy[v00] >> 16);
     int32_t x10 = (int16_t)(sxy[v10] & 0xFFFF);
@@ -1449,8 +1487,9 @@ static int32_t emit_floor_tile(
     }
     setPolyFT4(poly);
     setRGB0(poly, r, g, b);
+    /* PS1 strip order: TL, TR, BL, BR -- same order as setXY4 above. */
     setXY4(poly, x00, y00, x10, y10, x01, y01, x11, y11);
-    setUV4(poly, uv_u, 0, uv_u + 63, 0, uv_u, 63, uv_u + 63, 63);
+    setUV4(poly, u0, v0, u1, v0, u0, v1, u1, v1);
     poly->tpage = env_tpage;
     poly->clut = env_clut;
     ++mesh_emitted;
@@ -1485,7 +1524,8 @@ static void draw_floor_grid(const RenderView *view) {
             }
             if (!emit_floor_tile(
                 &floor_tile_styles[tile], floor_sxy, floor_sz,
-                v00, v10, v01, v11, floor_tile_shades[tile], floor_tile_uv_u[tile]
+                v00, v10, v01, v11, floor_tile_shades[tile],
+                floor_tile_cell[tile]
             )) {
                 return;
             }
@@ -1975,18 +2015,34 @@ static void sprite_cell_set(
     cell->clut = clut;
 }
 
+/* Corner order of every billboard: 0 TL, 1 TR, 2 BL, 3 BR -- exactly the
+ * strip (Z) order setXY4/setUV4 want.  side is -1/+1 across the quad, up is
+ * 0 (feet, on `base`) or 1 (head). */
+static const int8_t billboard_side[4] = { -1, 1, -1, 1 };
+static const int8_t billboard_up[4] = { 1, 1, 0, 0 };
+
 /* A camera-facing cylindrical billboard textured from an atlas cell.  base is
  * the bottom centre in fixed-point world space; the quad rises `height` units
  * from it and spans `half_w` units either side along the camera's right axis.
- * Emitted as ONE POLY_FT4 in PS1 strip order (TL, TR, BL, BR). */
-static int32_t draw_billboard(
+ * Emitted as ONE POLY_FT4 in PS1 strip order (TL, TR, BL, BR).
+ *
+ * spin is a 1.12 rotation (4096 = a full turn) applied to the four corners in
+ * the billboard's own plane, about the pivot (pivot_side, pivot_up) given in
+ * world units from the bottom centre.  spin == 0 leaves the quad upright and
+ * costs nothing extra: no sine/cosine, no per-corner rotation.  The dodge roll
+ * uses it to somersault the crouch frame about the character's own centre,
+ * which is why the pivot comes from the frame's artwork box rather than from
+ * the empty headroom of the tall 64x128 cell. */
+static int32_t draw_billboard_spin(
     const RenderView *view, const AldVec3 *base, int32_t half_w, int32_t height,
     const SpriteCell *cell, int32_t flip_u, int32_t r, int32_t g, int32_t b,
-    int32_t bias
+    int32_t bias, int32_t spin, int32_t pivot_side, int32_t pivot_up
 ) {
     int32_t cam_pos[3];
-    int32_t dx = (view->axis.m[0][0] * half_w) >> 12;
-    int32_t dz = (view->axis.m[0][2] * half_w) >> 12;
+    int32_t corner_x[4];
+    int32_t corner_y[4];
+    int32_t sine = 0;
+    int32_t cosine = ALD_ONE;
     MATRIX mv;
     SVECTOR verts[4];
     uint32_t sxy[4];
@@ -2003,6 +2059,27 @@ static int32_t draw_billboard(
     int32_t i;
     int32_t j;
 
+    if (spin != 0) {
+        spin = ald_angle_wrap(spin);
+        sine = isin(spin);
+        cosine = icos(spin);
+    }
+    for (i = 0; i < 4; ++i) {
+        int32_t side = (int32_t)billboard_side[i] * half_w;
+        int32_t up = billboard_up[i] ? height : 0;
+        if (spin != 0) {
+            /* Rotate about the pivot inside the billboard plane. */
+            int32_t local_x = side - pivot_side;
+            int32_t local_y = up - pivot_up;
+            side = pivot_side +
+                (((cosine * local_x) >> 12) - ((sine * local_y) >> 12));
+            up = pivot_up +
+                (((sine * local_x) >> 12) + ((cosine * local_y) >> 12));
+        }
+        corner_x[i] = side;
+        corner_y[i] = up;
+    }
+
     view_offset(view, base, cam_pos);
     for (i = 0; i < 3; ++i) {
         for (j = 0; j < 3; ++j) {
@@ -2013,14 +2090,13 @@ static int32_t draw_billboard(
     gte_SetRotMatrix(&mv);
     gte_SetTransMatrix(&mv);
 
-    verts[0].vx = (int16_t)(-dx); verts[0].vy = (int16_t)(-height);
-    verts[0].vz = (int16_t)(-dz); verts[0].pad = 0;
-    verts[1].vx = (int16_t)(dx);  verts[1].vy = (int16_t)(-height);
-    verts[1].vz = (int16_t)(dz);  verts[1].pad = 0;
-    verts[2].vx = (int16_t)(-dx); verts[2].vy = 0;
-    verts[2].vz = (int16_t)(-dz); verts[2].pad = 0;
-    verts[3].vx = (int16_t)(dx);  verts[3].vy = 0;
-    verts[3].vz = (int16_t)(dz);  verts[3].pad = 0;
+    /* Local x follows the camera's right axis, local y is world up. */
+    for (i = 0; i < 4; ++i) {
+        verts[i].vx = (int16_t)((view->axis.m[0][0] * corner_x[i]) >> 12);
+        verts[i].vy = (int16_t)(-corner_y[i]);
+        verts[i].vz = (int16_t)((view->axis.m[0][2] * corner_x[i]) >> 12);
+        verts[i].pad = 0;
+    }
 
     gte_ldv3(&verts[0], &verts[1], &verts[2]);
     gte_rtpt();
@@ -2068,6 +2144,17 @@ static int32_t draw_billboard(
     poly->clut = cell->clut;
     ++mesh_emitted;
     return 1;
+}
+
+/* Upright billboard (the common case): no spin, no pivot arithmetic. */
+static int32_t draw_billboard(
+    const RenderView *view, const AldVec3 *base, int32_t half_w, int32_t height,
+    const SpriteCell *cell, int32_t flip_u, int32_t r, int32_t g, int32_t b,
+    int32_t bias
+) {
+    return draw_billboard_spin(
+        view, base, half_w, height, cell, flip_u, r, g, b, bias, 0, 0, 0
+    );
 }
 
 /* The Far Lantern flame: an animated fx_atlas billboard above the lamp glass.
@@ -2183,13 +2270,19 @@ static void draw_slash_arc(
     }
 }
 
-/* Hero billboard: 96 x 96 so the square 64x64 cells keep their aspect. */
-#define HERO_HALF_W 48
-#define HERO_HEIGHT 96
+/* Billboard sizes are derived from the packed artwork box, not from the cell,
+ * so doubling the frame to 64x128 / 80x128 does not change how big a character
+ * looks on screen -- only how many texels describe it.
+ *
+ * Hero: the 62x58-texel content box at 1.5 world units per texel (the ratio
+ * the 64x64 cell / 96x96 quad already used) is 93 x 87 units.
+ * Hollow Sentinel: the 77x82-texel content box keeps the existing 2.5D
+ * cylinder proportions (72 x 136 for a 64x64 cell), i.e. 68 x 132 units. */
+#define HERO_HALF_W 46              /* 93 / 2 */
+#define HERO_HEIGHT 87
 
-/* Hollow Sentinel billboard: 72 x 136 (2.5D cylinder, per the PR spec). */
-#define ENEMY_HALF_W 36
-#define ENEMY_HEIGHT 136
+#define ENEMY_HALF_W 34             /* 68 / 2 */
+#define ENEMY_HEIGHT 132
 #define ENEMY_DEATH_FRAMES 60       /* crumble + heap, then the body is gone */
 #define ENEMY_OVERHEAD_FRAMES 12    /* last windup frames, raised overhead */
 #define ENEMY_SLAM_FRAMES 6         /* first recovery frames, the ground slam */
@@ -2202,9 +2295,15 @@ static void draw_player(const RenderView *view, const AldGame *game) {
     int32_t flip_u = 0;
     int32_t row;
     int32_t col = ALD_HERO_COL_IDLE;
+    int32_t frame;
     int32_t phase = -1;
+    int32_t spin = 0;
+    int32_t pivot_side = 0;
+    int32_t pivot_up = 0;
     SpriteCell cell;
-    /* Walk cycle: idle is not in the loop; walk 1-2-3-2 (ping-pong). */
+    /* Walk cycle: idle is not in the loop; walk 1-2-3-2 (ping-pong).  The
+     * pose only advances once per ALD_STRIDE_STEP of ground covered, so the
+     * legs stay locked to the (unchanged) movement speed. */
     static const int32_t walk_cycle[4] = { 1, 2, 3, 2 };
 
     if (rel_angle < 512 || rel_angle >= 3584) {
@@ -2219,8 +2318,25 @@ static void draw_player(const RenderView *view, const AldGame *game) {
     }
 
     row = dir;
-    if (player->state == ALD_ACTOR_DEAD || player->state == ALD_ACTOR_HURT ||
-        player->state == ALD_ACTOR_ROLL) {
+    if (player->state == ALD_ACTOR_ROLL) {
+        /* Dodge roll: the crouch frame somersaults in place.  The spin runs
+         * from 0 to a full turn (4096) across ALD_ROLL_DURATION frames and is
+         * applied to the billboard's four corners about the frame's own pivot,
+         * so the body tumbles cleanly instead of pivoting around the empty
+         * headroom of the taller cell. */
+        row = ALD_HERO_ROW_COMBAT;
+        col = ALD_HERO_COL_ROLL_HURT;
+        spin = ald_clamp(
+            ALD_ROLL_DURATION - player->state_time, 0, ALD_ROLL_DURATION
+        ) * ALD_ROLL_SPIN_PER_FRAME;
+        /* Tumble the way the dodge actually travels across the screen: a
+         * positive spin is counter-clockwise, so rolling toward the camera's
+         * right must turn clockwise. */
+        if (((player->roll_x * view->axis.m[0][0] +
+              player->roll_z * view->axis.m[0][2]) >> 12) > 0) {
+            spin = -spin;
+        }
+    } else if (player->state == ALD_ACTOR_DEAD || player->state == ALD_ACTOR_HURT) {
         row = ALD_HERO_ROW_COMBAT;
         col = ALD_HERO_COL_ROLL_HURT;
     } else if (player->state == ALD_ACTOR_ATTACK) {
@@ -2240,12 +2356,25 @@ static void draw_player(const RenderView *view, const AldGame *game) {
         col = walk_cycle[(player->walk_distance / ALD_STRIDE_STEP) & 3];
     }
 
+    /* Frame tables carry the page, the texel origin inside that page and the
+     * roll pivot: the two 256x256 pages hold rows 0/1 and rows 2/3. */
+    frame = ALD_HERO_FRAME(row, col);
     sprite_cell_set(
-        &cell, hero_tpage, hero_clut,
-        ALD_HERO_CELL_U(col), ALD_HERO_CELL_V(row), ALD_HERO_CELL_W, ALD_HERO_CELL_H
+        &cell, hero_tpage[ald_hero_frame_page[frame]], hero_clut,
+        (int32_t)ald_hero_frame_u[frame] + ALD_HERO_CONTENT_U,
+        (int32_t)ald_hero_frame_v[frame] + ALD_HERO_CONTENT_V,
+        ALD_HERO_CONTENT_W, ALD_HERO_CONTENT_H
     );
-    draw_billboard(view, &player->position, HERO_HALF_W, HERO_HEIGHT, &cell,
-        flip_u, 128, 128, 128, BIAS_NONE);
+    if (spin != 0) {
+        /* Pivot in 7-bit fractions of the content box (128 == 100%). */
+        pivot_side = ((HERO_HALF_W * 2) *
+            (int32_t)ald_hero_frame_pivot_x[frame]) >> 7;
+        pivot_side -= HERO_HALF_W;
+        pivot_up = (HERO_HEIGHT *
+            (int32_t)ald_hero_frame_pivot_y[frame]) >> 7;
+    }
+    draw_billboard_spin(view, &player->position, HERO_HALF_W, HERO_HEIGHT,
+        &cell, flip_u, 128, 128, 128, BIAS_NONE, spin, pivot_side, pivot_up);
 
     if (phase >= 0) {
         draw_slash_arc(view, player, phase);
@@ -2263,6 +2392,7 @@ static void draw_enemy(const RenderView *view, const AldGame *game) {
     int32_t flip_u = 0;
     int32_t row = ALD_ENEMY_ROW_FRONT;
     int32_t col;
+    int32_t frame;
     int32_t elapsed;
     int32_t tint_r = 128;
     int32_t tint_g = 128;
@@ -2313,14 +2443,19 @@ static void draw_enemy(const RenderView *view, const AldGame *game) {
         col = (elapsed < ENEMY_SLAM_FRAMES) ?
             ALD_ENEMY_COL_SLAM : ALD_ENEMY_COL_RECOVER;
     } else if (approaching && col == ALD_ENEMY_COL_IDLE_RIGHT) {
-        /* Right-facing march alternates with the idle frame. */
-        col = ((game->frame >> 3) & 1) ? ALD_ENEMY_COL_MARCH_RIGHT :
-            ALD_ENEMY_COL_IDLE_RIGHT;
+        /* Right-facing march alternates with the idle frame, one pose per
+         * ALD_STRIDE_STEP of ground the sentinel actually covers -- the same
+         * cadence rule as the hero, at the sentinel's slower march speed. */
+        col = ((enemy->walk_distance / ALD_STRIDE_STEP) & 1) ?
+            ALD_ENEMY_COL_MARCH_RIGHT : ALD_ENEMY_COL_IDLE_RIGHT;
     }
 
+    frame = ALD_ENEMY_FRAME(row, col);
     sprite_cell_set(
-        &cell, enemy_tpage, enemy_clut,
-        ALD_ENEMY_CELL_U(col), ALD_ENEMY_CELL_V(row), ALD_ENEMY_CELL_W, ALD_ENEMY_CELL_H
+        &cell, enemy_tpage[ald_enemy_frame_page[frame]], enemy_clut,
+        (int32_t)ald_enemy_frame_u[frame] + ALD_ENEMY_CONTENT_U,
+        (int32_t)ald_enemy_frame_v[frame] + ALD_ENEMY_CONTENT_V,
+        ALD_ENEMY_CONTENT_W, ALD_ENEMY_CONTENT_H
     );
     draw_billboard(view, &enemy->position, ENEMY_HALF_W, ENEMY_HEIGHT, &cell,
         flip_u, tint_r, tint_g, tint_b, BIAS_NONE);
