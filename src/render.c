@@ -1,8 +1,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <psxapi.h>
 #include <psxgpu.h>
 #include <psxgte.h>
+#include <psxpad.h>
 #include <inline_c.h>
 #include "render.h"
 #include "lore.h"
@@ -43,6 +45,30 @@
 #define TILE_SIZE 108
 #define TILE_HALF 54
 #define ARENA_EDGE ALD_ARENA_EDGE
+
+/* Profiler: an NTSC frame is 262 scanlines (240 visible + blanking).  Root
+ * Counter 1 counts HBlank periods, so GetRCnt(RCntCNT1) reset at the top of
+ * the frame reads directly in scanlines spent on game_update()+render_draw()
+ * before VSync(0).  Anything over 262 misses the next VBlank and drops the
+ * game to 30 FPS; the budget for a locked 60 FPS is well under 220. */
+#define PROFILER_FRAME_SCANLINES 262
+
+/* Tiny actor details (visor slits, shield bosses, grips, tatters) cost a
+ * full draw_mesh each and are sub-pixel past this view depth, so actor_part
+ * skips them beyond it.  Depth is in GTE view units (centre[2]). */
+#define DETAIL_SKIP_DEPTH 1200
+
+/* Shared courtyard floor grid: 11x11 shared vertices, 100 textured quads,
+ * instead of 100 draw_mesh calls (400 vertex transforms + 200 triangles). */
+#define FLOOR_GRID_N 11
+#define FLOOR_VERT_COUNT (FLOOR_GRID_N * FLOOR_GRID_N)
+#define FLOOR_TILE_COUNT (TILE_COUNT * TILE_COUNT)
+
+/* Pre-baked static courtyard geometry (walls, merlons, pillars, arch). */
+#define STATIC_MAX_VERTS 1280
+#define STATIC_MAX_FACES 1024
+#define STATIC_MAX_CHUNKS 64
+#define STATIC_MAX_STYLES 8
 
 #define BANNER_SOLID_FRAMES 120
 #define BANNER_FADE_END 180
@@ -131,6 +157,7 @@ typedef struct {
     int32_t bias;
     int32_t translucent;    /* additive POLY_F3 (slash trails) */
     int32_t single_slot;    /* every face shares the mesh centre's OT slot */
+    int32_t detail;         /* tiny part: skipped beyond DETAIL_SKIP_DEPTH */
 } MeshStyle;
 
 typedef struct {
@@ -142,6 +169,19 @@ typedef struct {
     int32_t shade;
 } ScreenTri;
 
+/* A projected four-sided face emitted as ONE POLY_FT4/POLY_F4 (one gte_nclip
+ * check) instead of two triangles (two primitives, two nclip checks).
+ * Corners are stored in perimeter order (c0,c1,c2,c3); emit_quad swaps the
+ * 3rd/4th corners into PS1 strip order when writing the primitive. */
+typedef struct {
+    int32_t x[4];
+    int32_t y[4];
+    int32_t u[4];
+    int32_t v[4];
+    int32_t depth;          /* average of the four corner depths */
+    int32_t shade;
+} ScreenQuad;
+
 /* A whole-body pose: facing plus an optional somersault about the torso. */
 typedef struct {
     AldVec3 base;
@@ -149,6 +189,7 @@ typedef struct {
     Mat3 tumble_m;
     Mat3 body;          /* yaw * tumble */
     int32_t has_tumble;
+    int32_t base_depth;     /* view depth of the actor base (centre[2]) */
 } ActorPose;
 
 /* A hinged limb: a swing matrix about a pivot in actor-local units. */
@@ -157,11 +198,22 @@ typedef struct {
     int32_t py;
     int32_t pz;
     Mat3 m;
+    int32_t is_identity;    /* no swing: identity frame, skip the combine */
 } Limb;
 
 static RenderContext renderer;
 static MATRIX identity_matrix;
 static int32_t mesh_emitted;
+
+/* Scanline profiler (Root Counter 1).  Live counters are latched in
+ * flip_buffers() just before VSync and reset for the next frame, so the HUD
+ * readout shows last frame's exact game_update()+render_draw() cost.  The
+ * readout is on by default and SELECT toggles it (see render_profiler_poll). */
+static int32_t profiler_visible = 1;
+static int32_t profiler_prim_count;         /* live: packets sent this frame */
+static int32_t profiler_scanlines_shown;    /* latched: CPU scanlines/frame */
+static int32_t profiler_prims_shown;        /* latched: primitives/frame */
+static int32_t gpu_dma_active;              /* previous flip queued GPU DMA */
 static const char *monster_label;
 static char area_banner[48];
 
@@ -195,8 +247,6 @@ static const AldFace box_faces[6] = {
     { 0, 4, 5, 1, 4, 235 },     /* -Y: top */
     { 3, 2, 6, 7, 4, 85 }       /* +Y: underside */
 };
-
-static const AldFace quad_face = { 0, 1, 2, 3, 4, 255 };
 
 /* ------------------------------------------------------------------------ */
 /* Packet allocation                                                        */
@@ -232,6 +282,7 @@ static void *allocate_primitive(RenderContext *context, int32_t ot_index, size_t
     primitive = allocate_packet(context, size);
     if (primitive != NULL) {
         addPrim(context->buffers[context->active].ot + ot_index, primitive);
+        ++profiler_prim_count;
     }
     return primitive;
 }
@@ -288,6 +339,7 @@ static void draw_text(
     context->next_packet = (uint8_t *)FntSort(
         context->buffers[context->active].ot + z, packet, x, y, text
     );
+    profiler_prim_count += count;
 }
 
 static int32_t text_width(const char *text) {
@@ -440,11 +492,11 @@ static void upload_textures(void) {
 /* Matrices                                                                 */
 /* ------------------------------------------------------------------------ */
 
+/* Explicit stores instead of memset: these run per actor per frame. */
 static void mat_identity(Mat3 *m) {
-    memset(m, 0, sizeof(*m));
-    m->m[0][0] = ALD_ONE;
-    m->m[1][1] = ALD_ONE;
-    m->m[2][2] = ALD_ONE;
+    m->m[0][0] = ALD_ONE; m->m[0][1] = 0;       m->m[0][2] = 0;
+    m->m[1][0] = 0;       m->m[1][1] = ALD_ONE; m->m[1][2] = 0;
+    m->m[2][0] = 0;       m->m[2][1] = 0;       m->m[2][2] = ALD_ONE;
 }
 
 /* out must not alias a or b. */
@@ -470,31 +522,25 @@ static void mat_vec(const Mat3 *m, const int32_t v[3], int32_t out[3]) {
 static void mat_rot_x(Mat3 *m, int32_t angle) {
     int32_t s = isin(angle);
     int32_t c = icos(angle);
-    mat_identity(m);
-    m->m[1][1] = c;
-    m->m[1][2] = -s;
-    m->m[2][1] = s;
-    m->m[2][2] = c;
+    m->m[0][0] = ALD_ONE; m->m[0][1] = 0; m->m[0][2] = 0;
+    m->m[1][0] = 0;       m->m[1][1] = c; m->m[1][2] = -s;
+    m->m[2][0] = 0;       m->m[2][1] = s; m->m[2][2] = c;
 }
 
 static void mat_rot_y(Mat3 *m, int32_t angle) {
     int32_t s = isin(angle);
     int32_t c = icos(angle);
-    mat_identity(m);
-    m->m[0][0] = c;
-    m->m[0][2] = s;
-    m->m[2][0] = -s;
-    m->m[2][2] = c;
+    m->m[0][0] = c;       m->m[0][1] = 0;       m->m[0][2] = s;
+    m->m[1][0] = 0;       m->m[1][1] = ALD_ONE; m->m[1][2] = 0;
+    m->m[2][0] = -s;      m->m[2][1] = 0;       m->m[2][2] = c;
 }
 
 static void mat_rot_z(Mat3 *m, int32_t angle) {
     int32_t s = isin(angle);
     int32_t c = icos(angle);
-    mat_identity(m);
-    m->m[0][0] = c;
-    m->m[0][1] = -s;
-    m->m[1][0] = s;
-    m->m[1][1] = c;
+    m->m[0][0] = c;       m->m[0][1] = -s;      m->m[0][2] = 0;
+    m->m[1][0] = s;       m->m[1][1] = c;       m->m[1][2] = 0;
+    m->m[2][0] = 0;       m->m[2][1] = 0;       m->m[2][2] = ALD_ONE;
 }
 
 /* Yaw is applied last (outermost), so pitch and roll are about the object's
@@ -671,6 +717,13 @@ static MeshStyle make_style(
     style.bias = bias;
     style.translucent = 0;
     style.single_slot = 0;
+    style.detail = 0;
+    return style;
+}
+
+/* Marks a style as a tiny detail part that actor_part may skip at range. */
+static MeshStyle detail_style(MeshStyle style) {
+    style.detail = 1;
     return style;
 }
 
@@ -781,6 +834,166 @@ static int32_t emit_triangle(
     }
     ++mesh_emitted;
     return 1;
+}
+
+/* Same screen rejection as outside_screen(), for a four-corner face. */
+static int32_t outside_screen_quad(const ScreenQuad *quad) {
+    int32_t common = 15;
+    int32_t min_x = quad->x[0];
+    int32_t max_x = quad->x[0];
+    int32_t min_y = quad->y[0];
+    int32_t max_y = quad->y[0];
+    int32_t i;
+    for (i = 0; i < 4; ++i) {
+        int32_t code = 0;
+        if (quad->x[i] < 0) {
+            code |= 1;
+        } else if (quad->x[i] >= ALD_SCREEN_W) {
+            code |= 2;
+        }
+        if (quad->y[i] < 0) {
+            code |= 4;
+        } else if (quad->y[i] >= ALD_SCREEN_H) {
+            code |= 8;
+        }
+        common &= code;
+        if (quad->x[i] < min_x) {
+            min_x = quad->x[i];
+        }
+        if (quad->x[i] > max_x) {
+            max_x = quad->x[i];
+        }
+        if (quad->y[i] < min_y) {
+            min_y = quad->y[i];
+        }
+        if (quad->y[i] > max_y) {
+            max_y = quad->y[i];
+        }
+    }
+    /* The GPU silently drops polygons wider than 1023 or taller than 511. */
+    return common != 0 || (max_x - min_x) > 1023 || (max_y - min_y) > 511;
+}
+
+/* Emits one POLY_FT4 (textured) or POLY_F4 (flat) primitive for a projected
+ * quad.  Returns 0 only when the packet buffer is full.
+ *
+ * PS1 quad primitives use strip (Z) order -- top-left, top-right,
+ * bottom-left, bottom-right -- NOT the perimeter loop order (c0,c1,c2,c3)
+ * that ScreenQuad is stored in.  The 3rd/4th corners are therefore swapped
+ * in setXY4/setUV4 below: corners are written (c0,c1,c3,c2) with their UVs
+ * following the same swap.  Writing perimeter order twists every quad into
+ * a bow-tie and flips/shears its texture. */
+static int32_t emit_quad(
+    const MeshStyle *style, int32_t forced_slot, const AldMaterial *mat,
+    const ScreenQuad *quad
+) {
+    RenderContext *context = &renderer;
+    int32_t ot_index;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+
+    if (outside_screen_quad(quad)) {
+        return 1;
+    }
+    ot_index = style->single_slot ?
+        forced_slot : depth_to_ot(quad->depth + style->bias);
+    fog_shade(
+        quad->depth, quad->shade, style->emissive,
+        style->r, style->g, style->b, &r, &g, &b
+    );
+
+    if (style->material >= 0) {
+        POLY_FT4 *polygon = (POLY_FT4 *)allocate_primitive(
+            context, ot_index, sizeof(POLY_FT4)
+        );
+        if (polygon == NULL) {
+            return 0;
+        }
+        setPolyFT4(polygon);
+        setRGB0(polygon, r, g, b);
+        setXY4(
+            polygon,
+            quad->x[0], quad->y[0], quad->x[1], quad->y[1],
+            quad->x[3], quad->y[3], quad->x[2], quad->y[2]
+        );
+        /* UVs are raw VRAM coordinates: mask into the 64x64 texture page so
+         * a coordinate can never reach 64+ and spill into the adjacent page
+         * or framebuffer.  Values built by emit_projected_quad are already
+         * local 0..63 per face (see draw_floor_grid); this keeps that
+         * guarantee at the single emission point for every POLY_FT4. */
+        setUV4(
+            polygon,
+            quad->u[0] & 63, quad->v[0] & 63, quad->u[1] & 63, quad->v[1] & 63,
+            quad->u[3] & 63, quad->v[3] & 63, quad->u[2] & 63, quad->v[2] & 63
+        );
+        /* 15-bit direct-colour page (tp = 2 from getTPage in
+         * upload_textures); direct colour has no CLUT, so clut stays 0. */
+        polygon->tpage = texture_tpage[mat->texture];
+        polygon->clut = 0;
+    } else {
+        POLY_F4 *polygon = (POLY_F4 *)allocate_primitive(
+            context, ot_index, sizeof(POLY_F4)
+        );
+        if (polygon == NULL) {
+            return 0;
+        }
+        setPolyF4(polygon);
+        setRGB0(polygon, r, g, b);
+        /* Same strip-order swap as POLY_FT4 above: (c0,c1,c3,c2). */
+        setXY4(
+            polygon,
+            quad->x[0], quad->y[0], quad->x[1], quad->y[1],
+            quad->x[3], quad->y[3], quad->x[2], quad->y[2]
+        );
+        if (style->translucent) {
+            setSemiTrans(polygon, 1);
+        }
+    }
+    ++mesh_emitted;
+    return 1;
+}
+
+/* A four-sided face whose corners were projected by the GTE: ONE emit and ONE
+ * gte_nclip check (on the first corner triangle, which shares the quad's
+ * winding) instead of two POLY_FT3 primitives with two nclip checks.  The OT
+ * depth is the four-corner average, a shift instead of a division.
+ *
+ * UVs are assigned by corner *position* (0..3) below, never by vertex index,
+ * so callers that share vertices across faces/tiles (the floor grid) still
+ * sample local page UVs u,v in [0,63] on every quad -- never i*64 across
+ * tiles, which would spill past the 64x64 page at u >= 64 / v >= 64. */
+static int32_t emit_projected_quad(
+    const MeshStyle *style, int32_t forced_slot, const AldMaterial *mat,
+    const uint32_t *sxy, const int32_t *sz,
+    int32_t i0, int32_t i1, int32_t i2, int32_t i3, int32_t shade
+) {
+    ScreenQuad quad;
+    int32_t visible;
+    int32_t indices[4];
+    int32_t p;
+
+    indices[0] = i0;
+    indices[1] = i1;
+    indices[2] = i2;
+    indices[3] = i3;
+
+    gte_ldsxy3(sxy[i0], sxy[i1], sxy[i2]);
+    gte_nclip();
+    gte_stopz(&visible);
+    if (visible <= 0) {
+        return 1;
+    }
+
+    for (p = 0; p < 4; ++p) {
+        quad.x[p] = (int16_t)(sxy[indices[p]] & 0xFFFF);
+        quad.y[p] = (int16_t)(sxy[indices[p]] >> 16);
+        quad.u[p] = mat->uv_offset + (corner_u[p] ? mat->uv_span : 0);
+        quad.v[p] = corner_v[p] ? 63 : 0;
+    }
+    quad.depth = (sz[i0] + sz[i1] + sz[i2] + sz[i3]) >> 2;
+    quad.shade = shade;
+    return emit_quad(style, forced_slot, mat, &quad);
 }
 
 /* A triangle whose three vertices were projected by the GTE for this mesh and
@@ -901,6 +1114,29 @@ static int32_t emit_clipped_face(
     return 1;
 }
 
+/* Projects count world-space vertices (already at sxy+base) through the GTE
+ * matrix currently loaded: gte_rtpt in triples, then gte_rtps singles for the
+ * 0..2 vertex tail, so e.g. the 121-vertex floor grid costs exactly 40
+ * gte_rtpt calls plus one gte_rtps. */
+static void project_batch(
+    const SVECTOR *vertices, int32_t count, int32_t base,
+    uint32_t *sxy, int32_t *sz
+) {
+    int32_t i = 0;
+    for (; i + 2 < count; i += 3) {
+        gte_ldv3(&vertices[i], &vertices[i + 1], &vertices[i + 2]);
+        gte_rtpt();
+        gte_stsxy3(&sxy[base + i], &sxy[base + i + 1], &sxy[base + i + 2]);
+        gte_stsz3(&sz[base + i], &sz[base + i + 1], &sz[base + i + 2]);
+    }
+    for (; i < count; ++i) {
+        gte_ldv0(&vertices[i]);
+        gte_rtps();
+        gte_stsxy(&sxy[base + i]);
+        gte_stsz(&sz[base + i]);
+    }
+}
+
 /* ------------------------------------------------------------------------ */
 /* Mesh drawing: the hardware transform pipeline                            */
 /* ------------------------------------------------------------------------ */
@@ -982,12 +1218,15 @@ static void draw_mesh(
         }
 
         if (in_front == count) {
-            ok = emit_projected_triangle(
-                style, forced_slot, mat, sxy, sz, indices, 0, 1, 2, face->shade
-            );
-            if (ok && count == 4) {
+            if (count == 4) {
+                /* One POLY_FT4/POLY_F4 + one nclip for the whole face. */
+                ok = emit_projected_quad(
+                    style, forced_slot, mat, sxy, sz,
+                    indices[0], indices[1], indices[2], indices[3], face->shade
+                );
+            } else {
                 ok = emit_projected_triangle(
-                    style, forced_slot, mat, sxy, sz, indices, 0, 2, 3, face->shade
+                    style, forced_slot, mat, sxy, sz, indices, 0, 1, 2, face->shade
                 );
             }
         } else if (in_front > 0) {
@@ -1061,30 +1300,172 @@ static void draw_box(
     draw_prism(view, x, y, z, yaw, pitch, roll, hx, hz, hx, hz, hy, style);
 }
 
-/* A flat, floor-aligned quad centred on (x, y, z) in the XZ plane. */
-static void draw_floor_tile(
-    const RenderView *view, int32_t x, int32_t y, int32_t z, int32_t half,
-    int32_t shade_index, int32_t r, int32_t g, int32_t b
-) {
-    SVECTOR vertices[4];
-    AldVec3 position;
-    AldFace face = quad_face;
-    MeshStyle style = make_style(MAT_COBBLE, r, g, b, 0, BIAS_FLOOR);
+/* Batched world->camera matrix for static geometry: rotation is the view
+ * axes and translation is the view transform of the world origin (-R*eye),
+ * loaded once per batch instead of once per box/tile. */
+static void make_view_matrix(const RenderView *view, MATRIX *mv) {
+    AldVec3 origin;
+    int32_t t[3];
     int32_t i;
+    int32_t j;
 
-    /* Order (-,-), (-,+), (+,+), (+,-) winds toward the camera above. */
-    vertices[0].vx = -half; vertices[0].vy = 0; vertices[0].vz = -half;
-    vertices[1].vx = -half; vertices[1].vy = 0; vertices[1].vz =  half;
-    vertices[2].vx =  half; vertices[2].vy = 0; vertices[2].vz =  half;
-    vertices[3].vx =  half; vertices[3].vy = 0; vertices[3].vz = -half;
-    for (i = 0; i < 4; ++i) {
-        vertices[i].pad = 0;
+    origin.x = 0;
+    origin.y = 0;
+    origin.z = 0;
+    view_offset(view, &origin, t);
+    for (i = 0; i < 3; ++i) {
+        for (j = 0; j < 3; ++j) {
+            mv->m[i][j] = (int16_t)view->axis.m[i][j];
+        }
+        mv->t[i] = t[i];
     }
-    face.shade = (uint8_t)shade_index;
-    position.x = ALD_FX(x);
-    position.y = ALD_FX(y);
-    position.z = ALD_FX(z);
-    draw_mesh(view, vertices, 4, &face, 1, NULL, &position, &style);
+}
+
+/* Shared courtyard floor grid, baked once in render_init(): 11x11 = 121
+ * world-space vertices shared by all 100 flagstones.  Per frame the 121
+ * vertices are projected in a single batch (40 gte_rtpt calls + one tail)
+ * and the 100 POLY_FT4 quads are emitted directly: previously this was 100
+ * draw_mesh calls, 400 vertex transforms and 200 POLY_FT3 triangles.  Tile
+ * tone/shade were recomputed per tile per frame; they are baked here too. */
+static SVECTOR floor_grid_verts[FLOOR_VERT_COUNT];
+static MeshStyle floor_tile_styles[FLOOR_TILE_COUNT];
+static uint8_t floor_tile_shades[FLOOR_TILE_COUNT];
+static uint32_t floor_sxy[FLOOR_VERT_COUNT];
+static int32_t floor_sz[FLOOR_VERT_COUNT];
+
+static void build_floor_grid(void) {
+    int32_t i;
+    int32_t j;
+
+    for (j = 0; j < FLOOR_GRID_N; ++j) {
+        for (i = 0; i < FLOOR_GRID_N; ++i) {
+            SVECTOR *vertex = &floor_grid_verts[j * FLOOR_GRID_N + i];
+            vertex->vx = (int16_t)(-ARENA_EDGE + i * TILE_SIZE);
+            vertex->vy = -1;
+            vertex->vz = (int16_t)(-ARENA_EDGE + j * TILE_SIZE);
+            vertex->pad = 0;
+        }
+    }
+    for (j = 0; j < TILE_COUNT; ++j) {
+        for (i = 0; i < TILE_COUNT; ++i) {
+            int32_t tone = 118 + (((i * 5) + (j * 3)) & 7) * 2;
+            int32_t shade = 214 + (((i * 7) ^ (j * 11)) & 31);
+            int32_t tile = j * TILE_COUNT + i;
+            floor_tile_styles[tile] = make_style(
+                MAT_COBBLE, tone, tone, tone + 4, 0, BIAS_FLOOR
+            );
+            floor_tile_shades[tile] = (uint8_t)shade;
+        }
+    }
+}
+
+/* Emits one courtyard floor tile as a single POLY_FT4 in PS1 strip (Z)
+ * order.  Corners are named by grid indices -- v00 = (i,j), v10 = (i+1,j),
+ * v01 = (i,j+1), v11 = (i+1,j+1) -- and are written to the primitive in
+ * Z-order (v00, v10, v01, v11), NOT perimeter order (v00, v10, v11, v01),
+ * which would twist the tile into a bow-tie.  UVs follow the same Z-order:
+ * (0,0), (63,0), (0,63), (63,63) -- u runs along grid i and v along grid j,
+ * all local to the 64x64 cobble page (never i*64/j*64, which would read
+ * past the page at u,v >= 64).
+ *
+ * This path is deliberately separate from emit_quad(): mesh faces arrive
+ * in perimeter order and are swapped there at emission, while floor
+ * corners go to setXY4/setUV4 in Z-order directly (swapping again would
+ * re-twist them, and the generic corner-position UVs would map u along
+ * j instead of i).  Front-face culling uses the (v00, v01, v11) triangle:
+ * the winding that faces a camera above the floor, as in the original
+ * per-tile floor quads.  The caller guarantees every corner is at or
+ * beyond NEAR_CLIP, so no saturated behind-camera coordinates reach here. */
+static int32_t emit_floor_tile(
+    const MeshStyle *style, const uint32_t *sxy, const int32_t *sz,
+    int32_t v00, int32_t v10, int32_t v01, int32_t v11, int32_t shade
+) {
+    ScreenQuad bounds;
+    POLY_FT4 *poly;
+    int32_t x00 = (int16_t)(sxy[v00] & 0xFFFF);
+    int32_t y00 = (int16_t)(sxy[v00] >> 16);
+    int32_t x10 = (int16_t)(sxy[v10] & 0xFFFF);
+    int32_t y10 = (int16_t)(sxy[v10] >> 16);
+    int32_t x01 = (int16_t)(sxy[v01] & 0xFFFF);
+    int32_t y01 = (int16_t)(sxy[v01] >> 16);
+    int32_t x11 = (int16_t)(sxy[v11] & 0xFFFF);
+    int32_t y11 = (int16_t)(sxy[v11] >> 16);
+    int32_t visible;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+
+    gte_ldsxy3(sxy[v00], sxy[v01], sxy[v11]);
+    gte_nclip();
+    gte_stopz(&visible);
+    if (visible <= 0) {
+        return 1;
+    }
+
+    /* Screen-rejection bounds only; corner order does not matter here. */
+    bounds.x[0] = x00; bounds.x[1] = x10; bounds.x[2] = x01; bounds.x[3] = x11;
+    bounds.y[0] = y00; bounds.y[1] = y10; bounds.y[2] = y01; bounds.y[3] = y11;
+    bounds.depth = (sz[v00] + sz[v10] + sz[v01] + sz[v11]) >> 2;
+    bounds.shade = shade;
+    if (outside_screen_quad(&bounds)) {
+        return 1;
+    }
+
+    fog_shade(
+        bounds.depth, shade, style->emissive,
+        style->r, style->g, style->b, &r, &g, &b
+    );
+
+    poly = (POLY_FT4 *)allocate_primitive(
+        &renderer, depth_to_ot(bounds.depth + style->bias), sizeof(POLY_FT4)
+    );
+    if (poly == NULL) {
+        return 0;
+    }
+    setPolyFT4(poly);
+    setRGB0(poly, r, g, b);
+    setXY4(poly, x00, y00, x10, y10, x01, y01, x11, y11);
+    setUV4(poly, 0, 0, 63, 0, 0, 63, 63, 63);
+    poly->tpage = texture_tpage[0];
+    poly->clut = 0;
+    ++mesh_emitted;
+    return 1;
+}
+
+static void draw_floor_grid(const RenderView *view) {
+    MATRIX mv;
+    int32_t i;
+    int32_t j;
+
+    make_view_matrix(view, &mv);
+    gte_SetRotMatrix(&mv);
+    gte_SetTransMatrix(&mv);
+    project_batch(floor_grid_verts, FLOOR_VERT_COUNT, 0, floor_sxy, floor_sz);
+
+    for (j = 0; j < TILE_COUNT; ++j) {
+        for (i = 0; i < TILE_COUNT; ++i) {
+            int32_t v00 = j * FLOOR_GRID_N + i;
+            int32_t v10 = v00 + 1;
+            int32_t v01 = v00 + FLOOR_GRID_N;
+            int32_t v11 = v01 + 1;
+            int32_t tile = j * TILE_COUNT + i;
+
+            /* Skip cleanly if any corner is behind/at the near plane: its
+             * projected coordinates are saturated garbage and must never
+             * reach setXY4.  Those tiles sit below/behind the camera,
+             * off-screen. */
+            if (floor_sz[v00] < NEAR_CLIP || floor_sz[v10] < NEAR_CLIP ||
+                floor_sz[v01] < NEAR_CLIP || floor_sz[v11] < NEAR_CLIP) {
+                continue;
+            }
+            if (!emit_floor_tile(
+                &floor_tile_styles[tile], floor_sxy, floor_sz,
+                v00, v10, v01, v11, floor_tile_shades[tile]
+            )) {
+                return;
+            }
+        }
+    }
 }
 
 /* Dark circular blob shadow on the courtyard floor (y = -2 is just above the
@@ -1122,157 +1503,525 @@ static void draw_shadow(const RenderView *view, const AldVec3 *center, int32_t r
 }
 
 /* ------------------------------------------------------------------------ */
-/* Courtyard                                                                */
+/* Courtyard: pre-baked static geometry + Far Lantern                       */
 /* ------------------------------------------------------------------------ */
 
-static void draw_wall_segment(
-    const RenderView *view, int32_t cx, int32_t cz, int32_t along_x
-) {
-    int32_t k;
-    draw_box(
-        view, cx, -60, cz, 0, 0, 0,
-        along_x ? TILE_HALF : 20, 60, along_x ? 20 : TILE_HALF,
-        ST(MAT_ASHLAR, 118, 112, 116)
-    );
-    /* Crenellations: two tapered merlons per segment leave gaps between them. */
-    for (k = -1; k <= 1; k += 2) {
-        int32_t mx = cx + (along_x ? k * 27 : 0);
-        int32_t mz = cz + (along_x ? 0 : k * 27);
-        if (along_x) {
-            draw_prism(
-                view, mx, -132, mz, 0, 0, 0, 11, 16, 14, 20, 12,
-                ST(MAT_ASHLAR, 124, 118, 122)
-            );
-        } else {
-            draw_prism(
-                view, mx, -132, mz, 0, 0, 0, 16, 11, 20, 14, 12,
-                ST(MAT_ASHLAR, 124, 118, 122)
-            );
-        }
+/* All static stonework (perimeter battlements + merlons, corner/broken/arch
+ * pillars, ruined arch voussoirs, fallen blocks, lantern ironwork) is baked
+ * ONCE in render_init() into world-space vertex/face buffers.  Per frame the
+ * CPU therefore does no mat_from_euler, no per-box matrix compose, no vertex
+ * construction and no draw_mesh call for static geometry: one view matrix is
+ * loaded, chunk vertices are projected in gte_rtpt batches, whole chunks
+ * behind/far/side of the camera are culled before transforming, and every
+ * 4-sided face is emitted as a single POLY_FT4.  A chunk is a wall segment,
+ * a pillar, the arch ring, etc. -- faces reference the shared global vertex
+ * buffer so projection results live in static_sxy/static_sz. */
+typedef struct {
+    int16_t v0;
+    int16_t v1;
+    int16_t v2;
+    int16_t v3;
+    uint8_t sides;
+    uint8_t shade;
+    uint8_t style;          /* index into static_styles[] */
+    uint8_t pad;
+} StaticFace;
+
+typedef struct {
+    int16_t start_vert;
+    int16_t vert_count;
+    int16_t start_face;
+    int16_t face_count;
+    AldVec3 centre;         /* bounding-box centre, 1.19.12 */
+    int32_t radius;         /* bounding radius, whole units (cull margin) */
+} StaticChunk;
+
+enum {
+    SS_STONE = 0,       /* ashlar walls and pillars */
+    SS_MERLON,          /* slightly paler crenellations */
+    SS_RUBBLE,          /* fallen blocks + lantern plinth */
+    SS_ARCH_L,          /* surviving arch voussoirs */
+    SS_ARCH_R,          /* broken arch stubs */
+    SS_IRON_POST,       /* lantern post */
+    SS_IRON_ROOF,       /* lantern roof */
+    SS_IRON_FINIAL,     /* lantern finial */
+    SS_COUNT
+};
+
+static SVECTOR static_verts[STATIC_MAX_VERTS];
+static StaticFace static_faces[STATIC_MAX_FACES];
+static StaticChunk static_chunks[STATIC_MAX_CHUNKS];
+static MeshStyle static_styles[STATIC_MAX_STYLES];
+static uint32_t static_sxy[STATIC_MAX_VERTS];
+static int32_t static_sz[STATIC_MAX_VERTS];
+static int32_t static_vert_count;
+static int32_t static_face_count;
+static int32_t static_chunk_count;
+
+/* Init-only builder state for the chunk currently being baked. */
+static int32_t builder_chunk_start_vert;
+static int32_t builder_chunk_start_face;
+static int32_t builder_min[3];
+static int32_t builder_max[3];
+
+static void static_chunk_begin(void) {
+    int32_t i;
+    builder_chunk_start_vert = static_vert_count;
+    builder_chunk_start_face = static_face_count;
+    for (i = 0; i < 3; ++i) {
+        builder_min[i] = 32000;
+        builder_max[i] = -32000;
     }
 }
 
-/* A shaft that thickens toward the ground, optionally with a flared capital. */
-static void draw_pillar(
-    const RenderView *view, int32_t x, int32_t z, int32_t half, int32_t hy,
-    int32_t capital, MeshStyle style
+static void static_chunk_end(void) {
+    StaticChunk *chunk;
+    int32_t vert_count = static_vert_count - builder_chunk_start_vert;
+    int32_t centre[3];
+    int32_t radius = 0;
+    int32_t i;
+
+    if (vert_count <= 0 || static_chunk_count >= STATIC_MAX_CHUNKS) {
+        return;
+    }
+    chunk = &static_chunks[static_chunk_count++];
+    chunk->start_vert = (int16_t)builder_chunk_start_vert;
+    chunk->vert_count = (int16_t)vert_count;
+    chunk->start_face = (int16_t)builder_chunk_start_face;
+    chunk->face_count = (int16_t)(static_face_count - builder_chunk_start_face);
+    for (i = 0; i < 3; ++i) {
+        centre[i] = (builder_min[i] + builder_max[i]) / 2;
+    }
+    chunk->centre.x = ALD_FX(centre[0]);
+    chunk->centre.y = ALD_FX(centre[1]);
+    chunk->centre.z = ALD_FX(centre[2]);
+    for (i = 0; i < vert_count; ++i) {
+        const SVECTOR *vertex = &static_verts[builder_chunk_start_vert + i];
+        int32_t dx = vertex->vx - centre[0];
+        int32_t dy = vertex->vy - centre[1];
+        int32_t dz = vertex->vz - centre[2];
+        int32_t distance = (int32_t)ald_isqrt(
+            (uint32_t)(dx * dx + dy * dy + dz * dz)
+        );
+        if (distance > radius) {
+            radius = distance;
+        }
+    }
+    chunk->radius = radius + 8;
+}
+
+/* Bakes one tapered prism (same 8-vertex layout/winding as draw_prism_at)
+ * into world space: local corners are rotated by the Euler angles (init
+ * only, never per frame) and translated to the box centre. */
+static void static_add_prism(
+    int32_t cx, int32_t cy, int32_t cz,
+    int32_t yaw, int32_t pitch, int32_t roll,
+    int32_t tx, int32_t tz, int32_t bx, int32_t bz, int32_t hy,
+    int32_t style_index
 ) {
-    draw_prism(view, x, -hy, z, 0, 0, 0, half - 3, half - 3, half, half, hy, style);
+    SVECTOR local[8];
+    int32_t start;
+    int32_t i;
+    int32_t f;
+
+    if (static_vert_count + 8 > STATIC_MAX_VERTS ||
+        static_face_count + 6 > STATIC_MAX_FACES) {
+        return;
+    }
+    local[0].vx = -tx; local[0].vy = -hy; local[0].vz = -tz;
+    local[1].vx =  tx; local[1].vy = -hy; local[1].vz = -tz;
+    local[2].vx =  bx; local[2].vy =  hy; local[2].vz = -bz;
+    local[3].vx = -bx; local[3].vy =  hy; local[3].vz = -bz;
+    local[4].vx = -tx; local[4].vy = -hy; local[4].vz =  tz;
+    local[5].vx =  tx; local[5].vy = -hy; local[5].vz =  tz;
+    local[6].vx =  bx; local[6].vy =  hy; local[6].vz =  bz;
+    local[7].vx = -bx; local[7].vy =  hy; local[7].vz =  bz;
+    for (i = 0; i < 8; ++i) {
+        local[i].pad = 0;
+    }
+
+    start = static_vert_count;
+    if (yaw != 0 || pitch != 0 || roll != 0) {
+        Mat3 rotation;
+        mat_from_euler(&rotation, yaw, pitch, roll);
+        for (i = 0; i < 8; ++i) {
+            int32_t in[3];
+            int32_t out[3];
+            in[0] = local[i].vx;
+            in[1] = local[i].vy;
+            in[2] = local[i].vz;
+            mat_vec(&rotation, in, out);
+            static_verts[start + i].vx = (int16_t)(cx + out[0]);
+            static_verts[start + i].vy = (int16_t)(cy + out[1]);
+            static_verts[start + i].vz = (int16_t)(cz + out[2]);
+            static_verts[start + i].pad = 0;
+        }
+    } else {
+        for (i = 0; i < 8; ++i) {
+            static_verts[start + i].vx = (int16_t)(cx + local[i].vx);
+            static_verts[start + i].vy = (int16_t)(cy + local[i].vy);
+            static_verts[start + i].vz = (int16_t)(cz + local[i].vz);
+            static_verts[start + i].pad = 0;
+        }
+    }
+    for (i = 0; i < 8; ++i) {
+        const SVECTOR *vertex = &static_verts[start + i];
+        int32_t coords[3];
+        int32_t a;
+        coords[0] = vertex->vx;
+        coords[1] = vertex->vy;
+        coords[2] = vertex->vz;
+        for (a = 0; a < 3; ++a) {
+            if (coords[a] < builder_min[a]) {
+                builder_min[a] = coords[a];
+            }
+            if (coords[a] > builder_max[a]) {
+                builder_max[a] = coords[a];
+            }
+        }
+    }
+    static_vert_count += 8;
+
+    for (f = 0; f < 6; ++f) {
+        StaticFace *face = &static_faces[static_face_count++];
+        face->v0 = (int16_t)(start + box_faces[f].v0);
+        face->v1 = (int16_t)(start + box_faces[f].v1);
+        face->v2 = (int16_t)(start + box_faces[f].v2);
+        face->v3 = (int16_t)(start + box_faces[f].v3);
+        face->sides = box_faces[f].sides;
+        face->shade = box_faces[f].shade;
+        face->style = (uint8_t)style_index;
+        face->pad = 0;
+    }
+}
+
+static void static_add_box(
+    int32_t cx, int32_t cy, int32_t cz,
+    int32_t yaw, int32_t pitch, int32_t roll,
+    int32_t hx, int32_t hy, int32_t hz, int32_t style_index
+) {
+    static_add_prism(
+        cx, cy, cz, yaw, pitch, roll, hx, hz, hx, hz, hy, style_index
+    );
+}
+
+/* A shaft that thickens toward the ground, optionally with a flared capital
+ * (geometry only; chunk begin/end is the caller's job). */
+static void static_add_pillar_geometry(
+    int32_t x, int32_t z, int32_t half, int32_t hy,
+    int32_t capital, int32_t style_index
+) {
+    static_add_prism(
+        x, -hy, z, 0, 0, 0, half - 3, half - 3, half, half, hy, style_index
+    );
     if (capital) {
-        draw_prism(
-            view, x, -2 * hy - 4, z, 0, 0, 0,
-            half + 6, half + 6, half - 1, half - 1, 5, style
+        static_add_prism(
+            x, -2 * hy - 4, z, 0, 0, 0,
+            half + 6, half + 6, half - 1, half - 1, 5, style_index
         );
     }
 }
 
-/* The surviving left half of a ruined archway: voussoir blocks laid along a
- * semicircle, each rolled to follow the curve, with the right half broken off
- * after two stones.  Offsets are from the arch centre (units). */
-static void draw_arch(const RenderView *view) {
+static void static_add_pillar(
+    int32_t x, int32_t z, int32_t half, int32_t hy,
+    int32_t capital, int32_t style_index
+) {
+    static_chunk_begin();
+    static_add_pillar_geometry(x, z, half, hy, capital, style_index);
+    static_chunk_end();
+}
+
+/* One 108-unit battlement segment: wall box plus two tapered merlons. */
+static void static_add_wall_segment(int32_t cx, int32_t cz, int32_t along_x) {
+    int32_t k;
+    static_chunk_begin();
+    static_add_box(
+        cx, -60, cz, 0, 0, 0,
+        along_x ? TILE_HALF : 20, 60, along_x ? 20 : TILE_HALF, SS_STONE
+    );
+    for (k = -1; k <= 1; k += 2) {
+        int32_t mx = cx + (along_x ? k * 27 : 0);
+        int32_t mz = cz + (along_x ? 0 : k * 27);
+        if (along_x) {
+            static_add_prism(mx, -132, mz, 0, 0, 0, 11, 16, 14, 20, 12, SS_MERLON);
+        } else {
+            static_add_prism(mx, -132, mz, 0, 0, 0, 16, 11, 20, 14, 12, SS_MERLON);
+        }
+    }
+    static_chunk_end();
+}
+
+/* Bakes the whole static courtyard once.  Coordinates and tints mirror the
+ * old per-frame draw_courtyard() exactly. */
+static void build_static_courtyard(void) {
     static const int16_t left_dx[5] = { -59, -53, -42, -27, -9 };
     static const int16_t left_dy[5] = { -9, -27, -42, -53, -59 };
     static const int16_t left_roll[5] = { -922, -717, -512, -307, -102 };
     static const int16_t right_dx[2] = { 59, 53 };
     static const int16_t right_dy[2] = { -9, -27 };
     static const int16_t right_roll[2] = { 922, 717 };
-    int32_t cx = (ALD_ARCH_LEFT_X + ALD_ARCH_RIGHT_X) / 2;
-    int32_t cy = -160;
+    int32_t i;
     int32_t k;
 
-    for (k = 0; k < 5; ++k) {
-        draw_box(
-            view, cx + left_dx[k], cy + left_dy[k], ALD_ARCH_Z,
-            0, 0, left_roll[k], 11, 8, 18, ST(MAT_ASHLAR, 122, 114, 118)
-        );
-    }
-    for (k = 0; k < 2; ++k) {
-        draw_box(
-            view, cx + right_dx[k], cy + right_dy[k], ALD_ARCH_Z,
-            0, 0, right_roll[k], 11, 8, 18, ST(MAT_ASHLAR, 116, 110, 114)
-        );
-    }
-}
-
-static void draw_lantern(const RenderView *view, int32_t flicker) {
-    int32_t x = ALD_LANTERN_X;
-    int32_t z = ALD_LANTERN_Z;
-
-    /* Plinth, a post that flares toward the ground, the glowing lamp, a peaked
-     * roof and a finial. */
-    draw_box(view, x, -6, z, 0, 0, 0, 14, 6, 14, ST(MAT_ASHLAR, 110, 104, 108));
-    draw_prism(view, x, -80, z, 0, 0, 0, 6, 6, 9, 9, 74, ST(MAT_IRON, 100, 96, 96));
-    draw_prism(
-        view, x, -170, z, 0, 0, 0, 21, 21, 17, 17, 28,
-        make_style(MAT_NONE, 255, flicker, 65, 1, BIAS_NONE)
-    );
-    draw_prism(view, x, -208, z, 0, 0, 0, 3, 3, 31, 31, 12, ST(MAT_IRON, 104, 100, 104));
-    draw_box(view, x, -224, z, 0, 0, 0, 3, 4, 3, ST(MAT_IRON, 110, 104, 104));
-
-    /* Warm amber halo: an inner ring of bright emissive motes and an outer
-     * ring of dimmer ones that pulse with the flicker. */
-    draw_box(view, 258, -170, 300, 0, 0, 0, 6, 6, 6, GLOW(255, flicker, 60));
-    draw_box(view, 239, -170, 333, 0, 0, 0, 6, 6, 6, GLOW(255, flicker, 60));
-    draw_box(view, 201, -170, 333, 0, 0, 0, 6, 6, 6, GLOW(255, flicker, 60));
-    draw_box(view, 182, -170, 300, 0, 0, 0, 6, 6, 6, GLOW(255, flicker, 60));
-    draw_box(view, 201, -170, 267, 0, 0, 0, 6, 6, 6, GLOW(255, flicker, 60));
-    draw_box(view, 239, -170, 267, 0, 0, 0, 6, 6, 6, GLOW(255, flicker, 60));
-    draw_box(view, 284, -170, 300, 0, 0, 0, 4, 4, 4, GLOW(150, flicker / 2, 40));
-    draw_box(view, 252, -170, 355, 0, 0, 0, 4, 4, 4, GLOW(150, flicker / 2, 40));
-    draw_box(view, 188, -170, 355, 0, 0, 0, 4, 4, 4, GLOW(150, flicker / 2, 40));
-    draw_box(view, 156, -170, 300, 0, 0, 0, 4, 4, 4, GLOW(150, flicker / 2, 40));
-    draw_box(view, 188, -170, 245, 0, 0, 0, 4, 4, 4, GLOW(150, flicker / 2, 40));
-    draw_box(view, 252, -170, 245, 0, 0, 0, 4, 4, 4, GLOW(150, flicker / 2, 40));
-}
-
-static void draw_courtyard(const RenderView *view, const AldGame *game) {
-    MeshStyle stone = ST(MAT_ASHLAR, 118, 112, 116);
-    MeshStyle rubble = ST(MAT_ASHLAR, 110, 104, 108);
-    int32_t i;
-    int32_t j;
-    int32_t flicker = 190 + (int32_t)((game->frame >> 3) & 31);
-
-    /* Tiled courtyard: 10 x 10 flagstones, 108 units each, on y = -1. */
-    for (i = 0; i < TILE_COUNT; ++i) {
-        for (j = 0; j < TILE_COUNT; ++j) {
-            int32_t x = -ARENA_EDGE + TILE_HALF + i * TILE_SIZE;
-            int32_t z = -ARENA_EDGE + TILE_HALF + j * TILE_SIZE;
-            int32_t tone = 118 + (((i * 5) + (j * 3)) & 7) * 2;
-            int32_t shade = 214 + (((i * 7) ^ (j * 11)) & 31);
-            draw_floor_tile(
-                view, x, -1, z, TILE_HALF, shade, tone, tone, tone + 4
-            );
-        }
-    }
+    static_styles[SS_STONE] = make_style(MAT_ASHLAR, 118, 112, 116, 0, BIAS_NONE);
+    static_styles[SS_MERLON] = make_style(MAT_ASHLAR, 124, 118, 122, 0, BIAS_NONE);
+    static_styles[SS_RUBBLE] = make_style(MAT_ASHLAR, 110, 104, 108, 0, BIAS_NONE);
+    static_styles[SS_ARCH_L] = make_style(MAT_ASHLAR, 122, 114, 118, 0, BIAS_NONE);
+    static_styles[SS_ARCH_R] = make_style(MAT_ASHLAR, 116, 110, 114, 0, BIAS_NONE);
+    static_styles[SS_IRON_POST] = make_style(MAT_IRON, 100, 96, 96, 0, BIAS_NONE);
+    static_styles[SS_IRON_ROOF] = make_style(MAT_IRON, 104, 100, 104, 0, BIAS_NONE);
+    static_styles[SS_IRON_FINIAL] = make_style(MAT_IRON, 110, 104, 104, 0, BIAS_NONE);
+    static_vert_count = 0;
+    static_face_count = 0;
+    static_chunk_count = 0;
 
     /* Perimeter battlements, built from 108-unit segments. */
     for (i = 0; i < TILE_COUNT; ++i) {
         int32_t c = -ARENA_EDGE + TILE_HALF + i * TILE_SIZE;
-        draw_wall_segment(view, c, -ARENA_EDGE, 1);
-        draw_wall_segment(view, c, ARENA_EDGE, 1);
-        draw_wall_segment(view, -ARENA_EDGE, c, 0);
-        draw_wall_segment(view, ARENA_EDGE, c, 0);
+        static_add_wall_segment(c, -ARENA_EDGE, 1);
+        static_add_wall_segment(c, ARENA_EDGE, 1);
+        static_add_wall_segment(-ARENA_EDGE, c, 0);
+        static_add_wall_segment(ARENA_EDGE, c, 0);
     }
 
     /* Corner pillars with flared capitals. */
-    draw_pillar(view, -ARENA_EDGE, -ARENA_EDGE, 26, 70, 1, stone);
-    draw_pillar(view,  ARENA_EDGE, -ARENA_EDGE, 26, 70, 1, stone);
-    draw_pillar(view, -ARENA_EDGE,  ARENA_EDGE, 26, 70, 1, stone);
-    draw_pillar(view,  ARENA_EDGE,  ARENA_EDGE, 26, 70, 1, stone);
+    static_add_pillar(-ARENA_EDGE, -ARENA_EDGE, 26, 70, 1, SS_STONE);
+    static_add_pillar( ARENA_EDGE, -ARENA_EDGE, 26, 70, 1, SS_STONE);
+    static_add_pillar(-ARENA_EDGE,  ARENA_EDGE, 26, 70, 1, SS_STONE);
+    static_add_pillar( ARENA_EDGE,  ARENA_EDGE, 26, 70, 1, SS_STONE);
 
     /* Broken pillars with fallen rubble (these block movement). */
-    draw_pillar(view, ALD_BROKEN_PILLAR_A_X, ALD_BROKEN_PILLAR_A_Z, 20, 45, 0, stone);
-    draw_box(view, -215, -12, -390, 300, 0, 0, 18, 12, 14, rubble);
-    draw_pillar(view, ALD_BROKEN_PILLAR_B_X, ALD_BROKEN_PILLAR_B_Z, 20, 30, 0, stone);
-    draw_box(view, 330, -10, 372, 150, 0, 0, 16, 10, 14, rubble);
+    static_chunk_begin();
+    static_add_pillar_geometry(
+        ALD_BROKEN_PILLAR_A_X, ALD_BROKEN_PILLAR_A_Z, 20, 45, 0, SS_STONE
+    );
+    static_add_box(-215, -12, -390, 300, 0, 0, 18, 12, 14, SS_RUBBLE);
+    static_chunk_end();
+
+    static_chunk_begin();
+    static_add_pillar_geometry(
+        ALD_BROKEN_PILLAR_B_X, ALD_BROKEN_PILLAR_B_Z, 20, 30, 0, SS_STONE
+    );
+    static_add_box(330, -10, 372, 150, 0, 0, 16, 10, 14, SS_RUBBLE);
+    static_chunk_end();
 
     /* Ruined archway behind the Far Lantern: two pillars, the surviving half
-     * of the arch and a fallen block. */
-    draw_pillar(view, ALD_ARCH_LEFT_X, ALD_ARCH_Z, 18, 80, 0, stone);
-    draw_pillar(view, ALD_ARCH_RIGHT_X, ALD_ARCH_Z, 18, 80, 0, stone);
-    draw_arch(view);
-    draw_box(view, 262, -14, 462, 200, 0, 0, 26, 14, 18, rubble);
+     * of the arch (seven voussoir blocks rolled along the curve) and a fallen
+     * block. */
+    static_add_pillar(ALD_ARCH_LEFT_X, ALD_ARCH_Z, 18, 80, 0, SS_STONE);
+    static_add_pillar(ALD_ARCH_RIGHT_X, ALD_ARCH_Z, 18, 80, 0, SS_STONE);
+    static_chunk_begin();
+    {
+        int32_t cx = (ALD_ARCH_LEFT_X + ALD_ARCH_RIGHT_X) / 2;
+        int32_t cy = -160;
+        for (k = 0; k < 5; ++k) {
+            static_add_box(
+                cx + left_dx[k], cy + left_dy[k], ALD_ARCH_Z,
+                0, 0, left_roll[k], 11, 8, 18, SS_ARCH_L
+            );
+        }
+        for (k = 0; k < 2; ++k) {
+            static_add_box(
+                cx + right_dx[k], cy + right_dy[k], ALD_ARCH_Z,
+                0, 0, right_roll[k], 11, 8, 18, SS_ARCH_R
+            );
+        }
+    }
+    static_chunk_end();
+    static_chunk_begin();
+    static_add_box(262, -14, 462, 200, 0, 0, 26, 14, 18, SS_RUBBLE);
+    static_chunk_end();
 
+    /* Far Lantern stone/ironwork: plinth, flared post, peaked roof, finial.
+     * The glowing lamp glass and halo stay dynamic in draw_lantern(). */
+    static_chunk_begin();
+    static_add_box(
+        ALD_LANTERN_X, -6, ALD_LANTERN_Z, 0, 0, 0, 14, 6, 14, SS_RUBBLE
+    );
+    static_add_prism(
+        ALD_LANTERN_X, -80, ALD_LANTERN_Z, 0, 0, 0, 6, 6, 9, 9, 74, SS_IRON_POST
+    );
+    static_add_prism(
+        ALD_LANTERN_X, -208, ALD_LANTERN_Z, 0, 0, 0, 3, 3, 31, 31, 12, SS_IRON_ROOF
+    );
+    static_add_box(
+        ALD_LANTERN_X, -224, ALD_LANTERN_Z, 0, 0, 0, 3, 4, 3, SS_IRON_FINIAL
+    );
+    static_chunk_end();
+}
+
+/* Per frame: cull each chunk by its baked centre+radius, project its shared
+ * vertices in one gte_rtpt batch under the single view matrix, and emit its
+ * faces as POLY_FT4 quads (one nclip each).  The view matrix is reloaded per
+ * chunk because the rare clipped-face fallback leaves an identity matrix in
+ * the GTE; that is still one load per chunk instead of one per box. */
+static void draw_static_courtyard(const RenderView *view) {
+    MATRIX mv;
+    int32_t chunk_index;
+
+    make_view_matrix(view, &mv);
+
+    for (chunk_index = 0; chunk_index < static_chunk_count; ++chunk_index) {
+        const StaticChunk *chunk = &static_chunks[chunk_index];
+        int32_t centre[3];
+        int32_t face_index;
+
+        view_offset(view, &chunk->centre, centre);
+        if (centre[2] < -CULL_BEHIND - chunk->radius ||
+            centre[2] > FOG_FAR + chunk->radius ||
+            ald_abs(centre[0]) > centre[2] + CULL_SIDE + chunk->radius) {
+            continue;
+        }
+
+        gte_SetRotMatrix(&mv);
+        gte_SetTransMatrix(&mv);
+        project_batch(
+            &static_verts[chunk->start_vert], chunk->vert_count,
+            chunk->start_vert, static_sxy, static_sz
+        );
+
+        for (face_index = 0; face_index < chunk->face_count; ++face_index) {
+            const StaticFace *face =
+                &static_faces[chunk->start_face + face_index];
+            const MeshStyle *style = &static_styles[face->style];
+            const AldMaterial *mat = &materials[style->material];
+            int32_t indices[4];
+            int32_t count = face->sides == 3 ? 3 : 4;
+            int32_t in_front = 0;
+            int32_t j;
+            int32_t ok = 1;
+
+            indices[0] = face->v0;
+            indices[1] = face->v1;
+            indices[2] = face->v2;
+            indices[3] = face->v3;
+            for (j = 0; j < count; ++j) {
+                if (static_sz[indices[j]] >= NEAR_CLIP) {
+                    ++in_front;
+                }
+            }
+            if (in_front == count) {
+                if (count == 4) {
+                    ok = emit_projected_quad(
+                        style, 0, mat, static_sxy, static_sz,
+                        indices[0], indices[1], indices[2], indices[3],
+                        face->shade
+                    );
+                } else {
+                    ok = emit_projected_triangle(
+                        style, 0, mat, static_sxy, static_sz, indices,
+                        0, 1, 2, face->shade
+                    );
+                }
+            } else if (in_front > 0) {
+                ok = emit_clipped_face(
+                    style, 0, mat, &mv, static_verts, indices, count,
+                    face->shade
+                );
+            } else {
+                continue;
+            }
+            if (!ok) {
+                return;
+            }
+        }
+    }
+}
+
+/* The Far Lantern halo as 4 screen-aligned additive POLY_F4 motes (two bright
+ * inner, two dim outer), replacing 12 separate 3D halo boxes (12 draw_mesh
+ * calls).  Mote centres sit at fixed offsets along the camera axes from the
+ * lamp, so the halo reads the same from any viewpoint; one depth division is
+ * shared by all four motes.  The additive draw mode packet is inserted after
+ * the motes in their OT slot so it executes immediately before them. */
+static void draw_lantern_motes(const RenderView *view, int32_t flicker) {
+    static const int32_t mote_dx[4] = { -38, 38, 0, 0 };
+    static const int32_t mote_dy[4] = { 0, 0, -52, 52 };
+    static const int32_t mote_half[4] = { 6, 6, 9, 9 };
+    AldVec3 lamp;
+    int32_t centre[3];
+    int32_t scale12;
+    int32_t slot;
+    int32_t emitted = 0;
+    int32_t k;
+
+    lamp.x = ALD_FX(ALD_LANTERN_X);
+    lamp.y = ALD_FX(-170);
+    lamp.z = ALD_FX(ALD_LANTERN_Z);
+    view_offset(view, &lamp, centre);
+    if (centre[2] < NEAR_CLIP || centre[2] > FOG_FAR) {
+        return;
+    }
+    scale12 = (PROJECTION_DISTANCE << 12) / centre[2];
+    slot = depth_to_ot(centre[2] + BIAS_EFFECT);
+
+    for (k = 0; k < 4; ++k) {
+        int32_t r = k < 2 ? 255 : 150;
+        int32_t g = k < 2 ? flicker : flicker >> 1;
+        int32_t b = k < 2 ? 60 : 40;
+        int32_t sx = ALD_SCREEN_W / 2 +
+            (((centre[0] + mote_dx[k]) * scale12) >> 12);
+        int32_t sy = ALD_SCREEN_H / 2 +
+            (((centre[1] + mote_dy[k]) * scale12) >> 12);
+        int32_t half = (mote_half[k] * scale12) >> 12;
+        uint8_t fr;
+        uint8_t fg;
+        uint8_t fb;
+        POLY_F4 *polygon;
+
+        if (half < 1) {
+            half = 1;
+        }
+        if (sx + half < 0 || sx - half >= ALD_SCREEN_W ||
+            sy + half < 0 || sy - half >= ALD_SCREEN_H) {
+            continue;
+        }
+        fog_shade(centre[2], 255, 1, r, g, b, &fr, &fg, &fb);
+        polygon = (POLY_F4 *)allocate_primitive(
+            &renderer, slot, sizeof(POLY_F4)
+        );
+        if (polygon == NULL) {
+            break;
+        }
+        setPolyF4(polygon);
+        setRGB0(polygon, fr, fg, fb);
+        setSemiTrans(polygon, 1);
+        /* PS1 strip order (TL, TR, BL, BR): swap the perimeter 3rd/4th. */
+        setXY4(
+            polygon,
+            sx - half, sy - half, sx + half, sy - half,
+            sx - half, sy + half, sx + half, sy + half
+        );
+        emitted = 1;
+    }
+
+    if (emitted) {
+        DR_TPAGE *mode = (DR_TPAGE *)allocate_primitive(
+            &renderer, slot, sizeof(DR_TPAGE)
+        );
+        if (mode != NULL) {
+            setDrawTPage(mode, 1, 1, getTPage(0, 1, 0, 0));
+        }
+    }
+}
+
+static void draw_lantern(const RenderView *view, int32_t flicker) {
+    /* Plinth, post, roof and finial are baked into the static mesh; only the
+     * glowing lamp glass (flickering) and its billboard halo are per-frame. */
+    draw_prism(
+        view, ALD_LANTERN_X, -170, ALD_LANTERN_Z, 0, 0, 0, 21, 21, 17, 17, 28,
+        make_style(MAT_NONE, 255, flicker, 65, 1, BIAS_NONE)
+    );
+    draw_lantern_motes(view, flicker);
+}
+
+static void draw_courtyard(const RenderView *view, const AldGame *game) {
+    int32_t flicker = 190 + (int32_t)((game->frame >> 3) & 31);
+
+    /* Batched shared-vertex floor grid (100 POLY_FT4), then the pre-baked
+     * static stonework chunks, then the dynamic lantern glow. */
+    draw_floor_grid(view);
+    draw_static_courtyard(view);
     draw_lantern(view, flicker);
 }
 
@@ -1284,10 +2033,26 @@ static void pose_init(
     ActorPose *pose, const AldVec3 *base, int32_t facing, int32_t tumble
 ) {
     pose->base = *base;
+    pose->base_depth = 0;
     mat_rot_y(&pose->yaw_m, facing);
-    mat_rot_x(&pose->tumble_m, tumble);
-    mat_mul(&pose->yaw_m, &pose->tumble_m, &pose->body);
-    pose->has_tumble = tumble != 0;
+    if (tumble != 0) {
+        mat_rot_x(&pose->tumble_m, tumble);
+        mat_mul(&pose->yaw_m, &pose->tumble_m, &pose->body);
+        pose->has_tumble = 1;
+    } else {
+        /* The common case: body is just the yaw, no 3x3 combine needed. */
+        mat_identity(&pose->tumble_m);
+        pose->body = pose->yaw_m;
+        pose->has_tumble = 0;
+    }
+}
+
+/* Records the actor base depth (centre[2]) once per actor per frame so
+ * actor_part can skip tiny detail parts beyond DETAIL_SKIP_DEPTH. */
+static void pose_measure_depth(ActorPose *pose, const RenderView *view) {
+    int32_t centre[3];
+    view_offset(view, &pose->base, centre);
+    pose->base_depth = centre[2];
 }
 
 /* Swing = yaw then pitch, about a pivot in actor-local units.  Positive pitch
@@ -1296,14 +2061,28 @@ static void limb_make(
     Limb *limb, int32_t px, int32_t py, int32_t pz,
     int32_t swing_yaw, int32_t swing_pitch
 ) {
-    Mat3 ry;
-    Mat3 rx;
     limb->px = px;
     limb->py = py;
     limb->pz = pz;
-    mat_rot_y(&ry, swing_yaw);
-    mat_rot_x(&rx, swing_pitch);
-    mat_mul(&ry, &rx, &limb->m);
+    /* Most limbs swing on one axis only (and idle limbs not at all): build
+     * the rotation directly instead of two rotations plus a 3x3 combine. */
+    if (swing_yaw == 0 && swing_pitch == 0) {
+        mat_identity(&limb->m);
+        limb->is_identity = 1;
+    } else if (swing_yaw == 0) {
+        mat_rot_x(&limb->m, swing_pitch);
+        limb->is_identity = 0;
+    } else if (swing_pitch == 0) {
+        mat_rot_y(&limb->m, swing_yaw);
+        limb->is_identity = 0;
+    } else {
+        Mat3 ry;
+        Mat3 rx;
+        mat_rot_y(&ry, swing_yaw);
+        mat_rot_x(&rx, swing_pitch);
+        mat_mul(&ry, &rx, &limb->m);
+        limb->is_identity = 0;
+    }
 }
 
 /* One body part.  (x, y, z) is its centre in actor-local units; the prism is
@@ -1326,10 +2105,13 @@ static void actor_part(
     const Mat3 *base_rotation = &pose->body;
     AldVec3 position;
 
+    if (style.detail && pose->base_depth > DETAIL_SKIP_DEPTH) {
+        return;
+    }
     v[0] = x;
     v[1] = y;
     v[2] = z;
-    if (limb != NULL) {
+    if (limb != NULL && !limb->is_identity) {
         rel[0] = x - limb->px;
         rel[1] = y - limb->py;
         rel[2] = z - limb->pz;
@@ -1466,6 +2248,7 @@ static void draw_player(const RenderView *view, const AldGame *game) {
     }
 
     pose_init(&pose, &player->position, player->facing, tumble);
+    pose_measure_depth(&pose, view);
     limb_make(&left_leg, -14, HIP_Y, 0, 0, walk);
     limb_make(&right_leg, 14, HIP_Y, 0, 0, -walk);
     limb_make(&left_arm, -38, SHOULDER_Y, 0, 0, guarding ? 620 : -(walk >> 2));
@@ -1475,9 +2258,9 @@ static void draw_player(const RenderView *view, const AldGame *game) {
     actor_part(view, &pose, NULL, 0, 0, -72, -20, 22, 3, 22, 3, 40,
         ST(MAT_CLOTH, 70, 66, 74));
     actor_part(view, &pose, NULL, 0, -14, -24, -22, 6, 3, 6, 3, 14,
-        ST(MAT_CLOTH, 58, 54, 60));
+        detail_style(ST(MAT_CLOTH, 58, 54, 60)));
     actor_part(view, &pose, NULL, 0, 8, -20, -22, 5, 3, 5, 3, 10,
-        ST(MAT_CLOTH, 58, 54, 60));
+        detail_style(ST(MAT_CLOTH, 58, 54, 60)));
 
     /* Torso: broad shoulders tapering to a narrow waist, with flared tassets. */
     actor_part(view, &pose, NULL, 0, 0, -82, 0, 28, 16, 19, 12, 30, iron);
@@ -1492,9 +2275,9 @@ static void draw_player(const RenderView *view, const AldGame *game) {
      * swept crest ridge. */
     actor_part(view, &pose, NULL, 0, 0, -138, 0, 15, 15, 18, 17, 17, iron_light);
     actor_part(view, &pose, NULL, 0, 0, -136, 17, 11, 2, 11, 2, 3,
-        ST(MAT_NONE, 20, 20, 24));
+        detail_style(ST(MAT_NONE, 20, 20, 24)));
     actor_part(view, &pose, NULL, 0, 0, -162, -3, 2, 9, 4, 13, 9,
-        ST(MAT_CLOTH, 150, 60, 56));
+        detail_style(ST(MAT_CLOTH, 150, 60, 56)));
 
     /* Tapered greaves and the walk cycle. */
     actor_part(view, &pose, &left_leg, 0, -14, -32, 0, 11, 12, 8, 10, 35,
@@ -1511,12 +2294,12 @@ static void draw_player(const RenderView *view, const AldGame *game) {
         actor_part(view, &pose, NULL, 0, -8, -90, shield_z, 19, 3, 2, 2, 30,
             ST(MAT_IRON, 128, 126, 138));
         actor_part(view, &pose, NULL, 0, -8, -98, shield_z + 4, 4, 2, 4, 2, 4,
-            ST(MAT_NONE, 130, 110, 60));
+            detail_style(ST(MAT_NONE, 130, 110, 60)));
     } else {
         actor_part(view, &pose, &left_arm, 0, -46, -78, 18, 16, 3, 2, 2, 26,
             ST(MAT_IRON, 118, 116, 126));
         actor_part(view, &pose, &left_arm, 0, -46, -86, 22, 4, 2, 4, 2, 4,
-            ST(MAT_NONE, 130, 110, 60));
+            detail_style(ST(MAT_NONE, 130, 110, 60)));
     }
 
     /* Right arm holds a longsword: the blade is laid along Z with a taper to
@@ -1526,9 +2309,9 @@ static void draw_player(const RenderView *view, const AldGame *game) {
     actor_part(view, &pose, &right_arm, ALD_ANGLE_QUARTER, 48, -80, 50,
         4, 2, 1, 1, 36, ST(MAT_IRON, 150, 150, 160));
     actor_part(view, &pose, &right_arm, 0, 48, -80, 12, 14, 3, 14, 3, 3,
-        ST(MAT_IRON, 96, 84, 70));
+        detail_style(ST(MAT_IRON, 96, 84, 70)));
     actor_part(view, &pose, &right_arm, 0, 48, -80, 3, 2, 7, 2, 7, 3,
-        ST(MAT_NONE, 40, 28, 24));
+        detail_style(ST(MAT_NONE, 40, 28, 24)));
 
     if (phase >= 0) {
         draw_slash_arc(view, player, phase);
@@ -1567,6 +2350,7 @@ static void draw_enemy(const RenderView *view, const AldGame *game) {
     }
 
     pose_init(&pose, &enemy->position, enemy->facing, 0);
+    pose_measure_depth(&pose, view);
     limb_make(&left_leg, -15, HIP_Y, 0, 0, walk);
     limb_make(&right_leg, 15, HIP_Y, 0, 0, -walk);
     limb_make(&left_arm, -40, SHOULDER_Y, 0, 0, -walk);
@@ -1581,7 +2365,7 @@ static void draw_enemy(const RenderView *view, const AldGame *game) {
     actor_part(view, &pose, NULL, 0, 0, -130, 0, 16, 16, 19, 19, 19,
         ST(MAT_IRON, 110, 100, 90));
     actor_part(view, &pose, NULL, 0, 0, -127, 19, 10, 2, 10, 2, 3,
-        ST(MAT_NONE, 16, 16, 20));
+        detail_style(ST(MAT_NONE, 16, 16, 20)));
     actor_part(view, &pose, &left_leg, 0, -15, -30, 0, 12, 13, 9, 10, 30,
         ST(MAT_IRON, 84, 80, 86));
     actor_part(view, &pose, &right_leg, 0, 15, -30, 0, 12, 13, 9, 10, 30,
@@ -1687,6 +2471,76 @@ static void render_status_cue(const RenderView *view, const AldGame *game) {
     draw_text(&renderer, x, y, HUD_TEXT_SLOT, cue);
 }
 
+/* Small decimal formatter for the profiler readout (HUD only, a few
+ * divisions per frame; never used in a vertex/triangle hot loop). */
+static void append_decimal(char **cursor, int32_t value, int32_t min_digits) {
+    char reversed[8];
+    int32_t count = 0;
+    int32_t digits;
+    int32_t i;
+
+    if (value < 0) {
+        value = -value;
+    }
+    do {
+        reversed[count++] = (char)('0' + (value % 10));
+        value /= 10;
+    } while (value > 0);
+    digits = count;
+    while (digits < min_digits) {
+        *(*cursor)++ = '0';
+        ++digits;
+    }
+    for (i = count - 1; i >= 0; --i) {
+        *(*cursor)++ = reversed[i];
+    }
+}
+
+static void format_profiler_line(
+    char *out, const char *label, int32_t value, int32_t min_digits,
+    const char *suffix
+) {
+    char *cursor = out;
+    const char *p;
+    for (p = label; *p != '\0'; ++p) {
+        *cursor++ = *p;
+    }
+    append_decimal(&cursor, value, min_digits);
+    for (p = suffix; *p != '\0'; ++p) {
+        *cursor++ = *p;
+    }
+    *cursor = '\0';
+}
+
+/* Compact top-right debug readout over a dark backing tile:
+ *     CPU:123/262   (HBlank scanlines used by game_update()+render_draw();
+ *                    NTSC frame = 262 lines, >262 drops to 30 FPS)
+ *     PRIMS:1234    (GPU primitives submitted that frame)
+ * SELECT toggles it (see render_profiler_poll). */
+static void render_profiler_hud(RenderContext *context) {
+    char cpu_line[20];
+    char prim_line[20];
+    int32_t cpu_width;
+    int32_t prim_width;
+    int32_t width;
+    int32_t x;
+
+    if (!profiler_visible) {
+        return;
+    }
+    format_profiler_line(
+        cpu_line, "CPU:", profiler_scanlines_shown, 3, "/262"
+    );
+    format_profiler_line(prim_line, "PRIMS:", profiler_prims_shown, 1, "");
+    cpu_width = text_width(cpu_line);
+    prim_width = text_width(prim_line);
+    width = (cpu_width > prim_width ? cpu_width : prim_width) + 4;
+    x = ALD_SCREEN_W - width - 4;
+    draw_tile(context, x, 2, width, 20, HUD_BACK_SLOT, 16, 18, 24);
+    draw_text(context, x + 2, 4, HUD_TEXT_SLOT, cpu_line);
+    draw_text(context, x + 2, 13, HUD_TEXT_SLOT, prim_line);
+}
+
 static void render_hud(const RenderView *view, const AldGame *game) {
     RenderContext *context = &renderer;
     const AldPlayer *player = &game->player;
@@ -1732,6 +2586,7 @@ static void render_hud(const RenderView *view, const AldGame *game) {
     }
 
     render_status_cue(view, game);
+    render_profiler_hud(context);
 
     if (enemy->state == ALD_ACTOR_DEAD &&
         ALD_ENEMY_RESPAWN - enemy->state_time < VANQUISHED_FRAMES) {
@@ -1749,20 +2604,72 @@ static void render_hud(const RenderView *view, const AldGame *game) {
 /* ------------------------------------------------------------------------ */
 
 /* The CPU builds this frame's ordering table while the GPU is still drawing
- * the previous one; only here do we wait, then swap on the vertical blank. */
+ * the previous one; only here do we wait, then swap on the vertical blank.
+ *
+ * Profiler: Root Counter 1 (HBlank) was reset at the top of the frame by
+ * render_frame_begin(), so sampling it here -- after game_update() and all
+ * of render_draw() built this frame's OT, before any sync wait -- gives the
+ * exact CPU scanlines this frame cost.  The latched values are what the HUD
+ * draws next frame.  DrawSync(0) is only paid when the previous flip's GPU
+ * DMA/drawing is really still active: DrawSync(1) reports the queued draw
+ * ops without waiting and IsIdleGPU reports the GPU drawing flag, so when
+ * both say idle the blocking sync is skipped entirely. */
 static void flip_buffers(void) {
     RenderBuffer *draw_buffer = &renderer.buffers[renderer.active];
     RenderBuffer *display_buffer = &renderer.buffers[renderer.active ^ 1];
 
-    DrawSync(0);
+    profiler_scanlines_shown = GetRCnt(RCntCNT1);
+    profiler_prims_shown = profiler_prim_count;
+
+    if (gpu_dma_active &&
+        (DrawSync(1) != 0 || IsIdleGPU(1) != 0)) {
+        DrawSync(0);
+    }
+    gpu_dma_active = 0;
+
     VSync(0);
     PutDispEnv(&display_buffer->disp);
     DrawOTagEnv(&draw_buffer->ot[OT_LENGTH - 1], &draw_buffer->draw);
+    gpu_dma_active = 1;
 
     renderer.active ^= 1;
     renderer.next_packet = (uint8_t *)renderer.buffers[renderer.active].packets;
     ClearOTagR(renderer.buffers[renderer.active].ot, OT_LENGTH);
     SetDispMask(1);
+
+    /* Restart the measurement for the next frame right after VSync (the
+     * frame loop also calls render_frame_begin() at the top). */
+    ResetRCnt(RCntCNT1);
+    StartRCnt(RCntCNT1);
+    profiler_prim_count = 0;
+}
+
+/* Resets the scanline profiler at the top of the frame, before input poll,
+ * game_update() and render_draw() run, so GetRCnt(RCntCNT1) at flip time is
+ * exactly the CPU cost of the frame in scanlines (262 = one NTSC frame). */
+void render_frame_begin(void) {
+    ResetRCnt(RCntCNT1);
+    StartRCnt(RCntCNT1);
+    profiler_prim_count = 0;
+}
+
+/* SELECT edge toggles the on-screen profiler readout. */
+void render_profiler_poll(uint16_t pressed_bits) {
+    if (pressed_bits & PAD_SELECT) {
+        profiler_visible = !profiler_visible;
+    }
+}
+
+void render_profiler_toggle(void) {
+    profiler_visible = !profiler_visible;
+}
+
+int32_t render_profiler_scanlines(void) {
+    return profiler_scanlines_shown;
+}
+
+int32_t render_profiler_prims(void) {
+    return profiler_prims_shown;
 }
 
 /* Area name comes from the lore data, upper-cased for the debug font. */
@@ -1815,6 +2722,20 @@ void render_init(void) {
     gte_SetGeomScreen(PROJECTION_DISTANCE);
     FntLoad(960, 0);
     upload_textures();
+    build_floor_grid();
+    build_static_courtyard();
+
+    /* HBlank scanline profiler: Root Counter 1 counts scanlines, target
+     * 0xFFFF (never reached: it is reset every frame), IRQ mode.  Started
+     * here and reset by render_frame_begin() at the top of every frame. */
+    SetRCnt(RCntCNT1, 0xFFFF, RCntMdINTR);
+    StartRCnt(RCntCNT1);
+    ResetRCnt(RCntCNT1);
+    profiler_visible = 1;
+    profiler_prim_count = 0;
+    profiler_scanlines_shown = 0;
+    profiler_prims_shown = 0;
+    gpu_dma_active = 0;
 
     build_area_banner();
     /* The lore names the encounter; fall back if the data lacks the entry. */
