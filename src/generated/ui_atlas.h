@@ -34,6 +34,27 @@
 #define ALD_UI_CELL_BOSS_ROW 1
 #define ALD_UI_CELL_BOSS_COL 1
 
+/* Tight content boxes (page pixel coordinates) of the pieces the HUD
+ * samples directly.  _U/_V is the top-left texel, _W/_H the size in
+ * texels, so a piece is drawn at its authored detail instead of the
+ * whole padded 128x64 cell being squeezed into a small rectangle. */
+#define ALD_UI_CAP_LEFT_U 29
+#define ALD_UI_CAP_LEFT_V 13
+#define ALD_UI_CAP_LEFT_W 74
+#define ALD_UI_CAP_LEFT_H 38
+#define ALD_UI_CAP_RIGHT_U 153
+#define ALD_UI_CAP_RIGHT_V 13
+#define ALD_UI_CAP_RIGHT_W 74
+#define ALD_UI_CAP_RIGHT_H 38
+#define ALD_UI_FLOURISH_LEFT_U 6
+#define ALD_UI_FLOURISH_LEFT_V 86
+#define ALD_UI_FLOURISH_LEFT_W 116
+#define ALD_UI_FLOURISH_LEFT_H 20
+#define ALD_UI_FLOURISH_RIGHT_U 134
+#define ALD_UI_FLOURISH_RIGHT_V 82
+#define ALD_UI_FLOURISH_RIGHT_W 116
+#define ALD_UI_FLOURISH_RIGHT_H 28
+
 #define ALD_UI_CELL_U(col) ((col) * ALD_UI_CELL_W)
 #define ALD_UI_CELL_V(row) ((row) * ALD_UI_CELL_H)
 #define ALD_UI_U1(col) (ALD_UI_CELL_U(col) + ALD_UI_CELL_W - 1)

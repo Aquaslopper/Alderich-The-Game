@@ -19,6 +19,7 @@
 - **Magenta (`#FF00FF`) Halo Prevention:** AI-generated PNGs have anti-aliased pink/purple border pixels (`R > G + 35 && B > G + 35`). `tools/build_atlases.py` MUST treat all such pixels as transparent index `0` (`0x0000`) AND clamp pink tint (`R`, `B` <= `G`) on 1-pixel opaque border edges.
 - **Aspect-Ratio Cropping:** Always trim empty transparent padding around each sprite cell, align feet to the bottom pixel row, and scale with `Image.NEAREST` preserving true aspect ratio—never stretch a wide image into a narrow box.
 - **Distance-Locked Animation Cadence:** Never drive walk cycles from a raw frame counter (causes ice-skating/floating), and never make `STRIDE_STEP` too small (causes frantic leg-pumping). Advance 1 walk frame every **`ALD_FX(40)`** world units traveled (`PLAYER_SPEED = 9216`).
+- **HUD Art Scale (no cell stretching):** UI atlas cells are padded; the art inside a `128×64` cell is only ~`74×38` (vitals caps) or `116×28` (flourishes). Sampling the whole cell into a `16×16` HUD quad shrinks the ornaments to ~9×9 texels. `tools/build_atlases.py` now emits tight content-box crops (`ALD_UI_CAP_*` / `ALD_UI_FLOURISH_*` `_U/_V/_W/_H`); always draw HUD pieces through those with `draw_ui_art()` at (or near) authored size.
 - **Roll Visuals:** During `ALD_ACTOR_ROLL`, use the crouch/roll sprite AND rotate the 2.5D billboard's 4 screen corners around its center over `ALD_ROLL_DURATION` frames.
 
 ### C. PS1 GPU & GTE Rendering Traps

@@ -96,6 +96,8 @@ RGB5 = Tuple[int, int, int]
 #            "frames" -> frames are packed sequentially over several pages
 #   vram_x : word x of page 0 (page n sits at vram_x + n * 64)
 #   defines: semantic frame names emitted into the header
+#   crops  : ((name, col, row), ...) tight content box of a cell, emitted as
+#            ALD_<SHEET>_<NAME>_U/_V/_W/_H so the HUD samples the artwork
 ATLASES: Dict[str, dict] = {
     "hero": dict(
         src=(4, 4, 64, 64),
@@ -165,6 +167,16 @@ ATLASES: Dict[str, dict] = {
             "COL_LEFT_CAP 0", "COL_RIGHT_CAP 1",
             "CELL_DIVIDER_ROW 1", "CELL_DIVIDER_COL 0",
             "CELL_BOSS_ROW 1", "CELL_BOSS_COL 1",
+        ),
+        # HUD art is authored far smaller than its padded 128x64 cell.  These
+        # crops are the tight content boxes, so the HUD can sample the artwork
+        # at its authored size (u/v/w/h defines per entry) instead of
+        # stretching the whole mostly-empty cell into a tiny rectangle.
+        crops=(
+            ("CAP_LEFT", 0, 0),
+            ("CAP_RIGHT", 1, 0),
+            ("FLOURISH_LEFT", 0, 1),
+            ("FLOURISH_RIGHT", 1, 1),
         ),
     ),
 }
@@ -429,6 +441,28 @@ class Sheet:
 
     def blank_page(self) -> List[Optional[RGB]]:
         return [None] * (PAGE_W * PAGE_H)
+
+    def cell_box(self, col: int, row: int) -> Tuple[int, int, int, int]:
+        """Tight content box of one placed cell, in page pixel coordinates."""
+        if col < 0 or col >= self.cols or row < 0 or row >= self.rows:
+            raise ValueError(
+                "%s: crop cell (%d,%d) outside the %dx%d grid"
+                % (self.name, col, row, self.cols, self.rows)
+            )
+        if self.cell_w != self.src_cell_w or self.cell_h != self.src_cell_h:
+            raise ValueError("%s: crops need a 1:1 grid layout" % self.name)
+        page = self.pages[0]
+        ox = col * self.cell_w
+        oy = row * self.cell_h
+        rect: List[Optional[RGB]] = []
+        for y in range(self.cell_h):
+            base = (oy + y) * PAGE_W + ox
+            rect.extend(page[base:base + self.cell_w])
+        box = content_box(rect, self.cell_w, self.cell_h)
+        if box is None:
+            raise ValueError("%s: crop cell (%d,%d) is empty"
+                             % (self.name, col, row))
+        return (ox + box[0], oy + box[1], ox + box[2], oy + box[3])
 
     # -- build ------------------------------------------------------------
     def load(self) -> None:
@@ -715,7 +749,8 @@ def pack_4bit_words(indices: Sequence[int]) -> List[int]:
 
 def write_header(
     sheet: Sheet, palette: Sequence[RGB5], page_words: Sequence[Sequence[int]],
-    defines: Sequence[str]
+    defines: Sequence[str],
+    crops: Sequence[Tuple[str, int, int, int, int]] = ()
 ) -> Path:
     name = sheet.name
     upper = name.upper()
@@ -786,6 +821,20 @@ def write_header(
         ])
     for define in defines:
         lines.append("#define ALD_%s_%s" % (upper, define))
+    if crops:
+        lines.extend([
+            "",
+            "/* Tight content boxes (page pixel coordinates) of the pieces the HUD",
+            " * samples directly.  _U/_V is the top-left texel, _W/_H the size in",
+            " * texels, so a piece is drawn at its authored detail instead of the",
+            " * whole padded %dx%d cell being squeezed into a small rectangle. */"
+            % (cell_w, cell_h),
+        ])
+        for crop_name, u0, v0, crop_w, crop_h in crops:
+            lines.append("#define ALD_%s_%s_U %d" % (upper, crop_name, u0))
+            lines.append("#define ALD_%s_%s_V %d" % (upper, crop_name, v0))
+            lines.append("#define ALD_%s_%s_W %d" % (upper, crop_name, crop_w))
+            lines.append("#define ALD_%s_%s_H %d" % (upper, crop_name, crop_h))
     lines.extend([
         "",
         "#define ALD_%s_CELL_U(col) ((col) * ALD_%s_CELL_W)" % (upper, upper),
@@ -943,7 +992,11 @@ def build_one(name: str) -> None:
     palette = build_clut(sheet.pages)
     page_indices = [quantize_page(page, palette) for page in sheet.pages]
     page_words = [pack_4bit_words(indices) for indices in page_indices]
-    header = write_header(sheet, palette, page_words, spec["defines"])
+    crops = []
+    for crop_name, col, row in spec.get("crops", ()):
+        u0, v0, u1, v1 = sheet.cell_box(col, row)
+        crops.append((crop_name, u0, v0, u1 - u0 + 1, v1 - v0 + 1))
+    header = write_header(sheet, palette, page_words, spec["defines"], crops)
     preview = PREVIEW_DIR / ("quantized_%s.png" % name)
     write_preview(preview, sheet, palette, page_indices)
     if name == "hero":

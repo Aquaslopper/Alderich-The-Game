@@ -80,6 +80,55 @@
 #define HUD_FILL_SLOT 1
 #define HUD_BACK_SLOT 2
 
+/* Vitals frame, top-left.  The two gothic caps are drawn at their authored
+ * size (ALD_UI_CAP_*_W/H, 74x38 texels) instead of squeezing the padded
+ * 128x64 cell into 16x16, and the HP/stamina fills sit in the channel between
+ * the caps' two rails.  Rail rows line up with the rails baked into the cap
+ * artwork (art rows 11..16 and 29..32 of the 38-row crop), so the flat strips
+ * continue them across the middle. */
+#define VITALS_LEFT_X 0
+#define VITALS_RIGHT_X 146
+#define VITALS_CAP_Y 2
+#define VITALS_CAP_W ALD_UI_CAP_LEFT_W
+#define VITALS_CAP_H ALD_UI_CAP_LEFT_H
+#define VITALS_RAIL_X 62
+#define VITALS_RAIL_W 126
+#define VITALS_RAIL_TOP_Y 13
+#define VITALS_RAIL_TOP_H 6
+#define VITALS_RAIL_BOT_Y 31
+#define VITALS_RAIL_BOT_H 4
+#define VITALS_FILL_X 64
+#define VITALS_FILL_W 122
+#define VITALS_HP_Y 19
+#define VITALS_HP_H 8
+#define VITALS_ST_Y 27
+#define VITALS_ST_H 4
+
+/* Foe health bar, bottom-centre.  Same treatment: a real bar with rails, and
+ * the wide flourish piece drawn twice (second half mirrored) underneath at its
+ * authored 116x28 size. */
+#define BOSS_LABEL_Y 178
+#define BOSS_RAIL_X 36
+#define BOSS_RAIL_W 248
+#define BOSS_RAIL_TOP_Y 188
+#define BOSS_RAIL_BOT_Y 204
+#define BOSS_RAIL_H 4
+#define BOSS_BACK_Y 192
+#define BOSS_BACK_H 12
+#define BOSS_FILL_X 40
+#define BOSS_FILL_Y 194
+#define BOSS_FILL_W 240
+#define BOSS_FILL_H 8
+#define BOSS_FLOURISH_Y 208
+#define BOSS_FLOURISH_X 44
+#define BOSS_FLOURISH_W ALD_UI_FLOURISH_RIGHT_W
+#define BOSS_FLOURISH_H ALD_UI_FLOURISH_RIGHT_H
+
+/* Flat stone tone that continues the rails painted into the HUD artwork. */
+#define HUD_RAIL_R 58
+#define HUD_RAIL_G 54
+#define HUD_RAIL_B 62
+
 /* Sword swing (phase = frames since the attack began). */
 #define SWING_WINDUP_END 6
 #define SWING_STRIKE_END 12
@@ -1796,7 +1845,11 @@ static void static_add_pillar(
     static_chunk_end();
 }
 
-/* One 108-unit battlement segment: wall box plus two tapered merlons. */
+/* One 108-unit battlement segment: wall box plus two tapered merlons.  The
+ * merlons used to read as gravel from the arena floor, so they are now 34x46
+ * at the base and 30 units tall, with the base still exactly on the wall top
+ * (y=-120), i.e. centre y = -(120 + 15). */
+#define MERLON_CY (-135)
 static void static_add_wall_segment(int32_t cx, int32_t cz, int32_t along_x) {
     int32_t k;
     static_chunk_begin();
@@ -1808,9 +1861,13 @@ static void static_add_wall_segment(int32_t cx, int32_t cz, int32_t along_x) {
         int32_t mx = cx + (along_x ? k * 27 : 0);
         int32_t mz = cz + (along_x ? 0 : k * 27);
         if (along_x) {
-            static_add_prism(mx, -132, mz, 0, 0, 0, 11, 16, 14, 20, 12, SS_MERLON);
+            static_add_prism(
+                mx, MERLON_CY, mz, 0, 0, 0, 14, 19, 17, 23, 15, SS_MERLON
+            );
         } else {
-            static_add_prism(mx, -132, mz, 0, 0, 0, 16, 11, 20, 14, 12, SS_MERLON);
+            static_add_prism(
+                mx, MERLON_CY, mz, 0, 0, 0, 19, 14, 23, 17, 15, SS_MERLON
+            );
         }
     }
     static_chunk_end();
@@ -1894,14 +1951,14 @@ static void build_static_courtyard(void) {
     }
     static_chunk_end();
     static_chunk_begin();
-    static_add_box(262, -14, 462, 200, 0, 0, 26, 14, 18, SS_RUBBLE);
+    static_add_box(262, -20, 462, 200, 0, 0, 38, 20, 26, SS_RUBBLE);
     static_chunk_end();
 
     /* Far Lantern stone/ironwork: plinth, flared post, peaked roof, finial.
      * The glowing lamp glass and halo stay dynamic in draw_lantern(). */
     static_chunk_begin();
     static_add_box(
-        ALD_LANTERN_X, -6, ALD_LANTERN_Z, 0, 0, 0, 14, 6, 14, SS_RUBBLE
+        ALD_LANTERN_X, -8, ALD_LANTERN_Z, 0, 0, 0, 18, 8, 18, SS_RUBBLE
     );
     static_add_prism(
         ALD_LANTERN_X, -80, ALD_LANTERN_Z, 0, 0, 0, 6, 6, 9, 9, 74, SS_IRON_POST
@@ -2597,7 +2654,9 @@ static void format_profiler_line(
     *cursor = '\0';
 }
 
-/* Compact top-right debug readout over a dark backing tile:
+/* Compact debug readout over a dark backing tile, right-aligned just below the
+ * vitals frame (the caps are full-size now, so the top-right corner is free of
+ * usable space):
  *     CPU:123/262   (HBlank scanlines used by game_update()+render_draw();
  *                    NTSC frame = 262 lines, >262 drops to 30 FPS)
  *     PRIMS:1234    (GPU primitives submitted that frame)
@@ -2621,28 +2680,43 @@ static void render_profiler_hud(RenderContext *context) {
     prim_width = text_width(prim_line);
     width = (cpu_width > prim_width ? cpu_width : prim_width) + 4;
     x = ALD_SCREEN_W - width - 4;
-    draw_tile(context, x, 2, width, 20, HUD_BACK_SLOT, 16, 18, 24);
-    draw_text(context, x + 2, 4, HUD_TEXT_SLOT, cpu_line);
-    draw_text(context, x + 2, 13, HUD_TEXT_SLOT, prim_line);
+    draw_tile(context, x, VITALS_CAP_Y + VITALS_CAP_H + 6, width, 20,
+        HUD_BACK_SLOT, 16, 18, 24);
+    draw_text(context, x + 2, VITALS_CAP_Y + VITALS_CAP_H + 8,
+        HUD_TEXT_SLOT, cpu_line);
+    draw_text(context, x + 2, VITALS_CAP_Y + VITALS_CAP_H + 17,
+        HUD_TEXT_SLOT, prim_line);
 }
 
-/* One gothic frame piece from the ui atlas, drawn over the HUD bars.  The
- * atlas cell is stretched to the requested rectangle (nearest sampling). */
-static void draw_ui_piece(int32_t x, int32_t y, int32_t w, int32_t h, int32_t u, int32_t v) {
+/* One piece of HUD artwork from the ui atlas, sampled through its tight
+ * content box (ALD_UI_*_U/_V/_W/_H) instead of the whole padded 128x64 cell.
+ * The cell is mostly empty padding, so stretching it into the HUD turned the
+ * gothic ornaments into a few illegible texels; the crop keeps the authored
+ * detail and aspect.  `mirror` flips the piece horizontally (the left cap and
+ * the right cap are authored separately, but the bottom flourish is drawn as a
+ * mirrored pair). */
+static void draw_ui_art(
+    int32_t x, int32_t y, int32_t w, int32_t h,
+    int32_t u, int32_t v, int32_t uw, int32_t vh, int32_t mirror
+) {
     POLY_FT4 *poly = (POLY_FT4 *)allocate_primitive(
         &renderer, HUD_TEXT_SLOT, sizeof(POLY_FT4)
     );
+    int32_t u0 = u;
+    int32_t u1 = u + uw - 1;
+    int32_t v0 = v;
+    int32_t v1 = v + vh - 1;
     if (poly == NULL) {
         return;
     }
     setPolyFT4(poly);
     setRGB0(poly, 128, 128, 128);
     setXY4(poly, x, y, x + w - 1, y, x, y + h - 1, x + w - 1, y + h - 1);
-    setUV4(
-        poly,
-        u, v, u + ALD_UI_CELL_W - 1, v,
-        u, v + ALD_UI_CELL_H - 1, u + ALD_UI_CELL_W - 1, v + ALD_UI_CELL_H - 1
-    );
+    if (mirror) {
+        setUV4(poly, u1, v0, u0, v0, u1, v1, u0, v1);
+    } else {
+        setUV4(poly, u0, v0, u1, v0, u0, v1, u1, v1);
+    }
     poly->tpage = ui_tpage;
     poly->clut = ui_clut;
 }
@@ -2653,15 +2727,24 @@ static void render_hud(const RenderView *view, const AldGame *game) {
     const AldEnemy *enemy = &game->enemy;
     int32_t in_combat;
 
-    /* Souls-style vitals, top-left: HP (red) over stamina (green). */
-    draw_bar(context, 8, 8, 112, 5,
+    /* Souls-style vitals, top-left: HP (red) over stamina (green), framed by
+     * the two gothic caps with a rail above and below the fills. */
+    draw_tile(context, VITALS_RAIL_X, VITALS_RAIL_TOP_Y,
+        VITALS_RAIL_W, VITALS_RAIL_TOP_H, HUD_FILL_SLOT,
+        HUD_RAIL_R, HUD_RAIL_G, HUD_RAIL_B);
+    draw_tile(context, VITALS_RAIL_X, VITALS_RAIL_BOT_Y,
+        VITALS_RAIL_W, VITALS_RAIL_BOT_H, HUD_FILL_SLOT,
+        HUD_RAIL_R, HUD_RAIL_G, HUD_RAIL_B);
+    draw_bar(context, VITALS_FILL_X, VITALS_HP_Y, VITALS_FILL_W, VITALS_HP_H,
         player->health, player->max_health, 190, 28, 28);
-    draw_bar(context, 8, 15, 112, 3,
+    draw_bar(context, VITALS_FILL_X, VITALS_ST_Y, VITALS_FILL_W, VITALS_ST_H,
         player->stamina, player->max_stamina, 80, 180, 70);
-    draw_ui_piece(0, 4, 16, 16, ALD_UI_CELL_U(ALD_UI_COL_LEFT_CAP),
-        ALD_UI_CELL_V(0));
-    draw_ui_piece(120, 4, 16, 16, ALD_UI_CELL_U(ALD_UI_COL_RIGHT_CAP),
-        ALD_UI_CELL_V(0));
+    draw_ui_art(VITALS_LEFT_X, VITALS_CAP_Y, VITALS_CAP_W, VITALS_CAP_H,
+        ALD_UI_CAP_LEFT_U, ALD_UI_CAP_LEFT_V,
+        ALD_UI_CAP_LEFT_W, ALD_UI_CAP_LEFT_H, 0);
+    draw_ui_art(VITALS_RIGHT_X, VITALS_CAP_Y, VITALS_CAP_W, VITALS_CAP_H,
+        ALD_UI_CAP_RIGHT_U, ALD_UI_CAP_RIGHT_V,
+        ALD_UI_CAP_RIGHT_W, ALD_UI_CAP_RIGHT_H, 0);
 
     /* Foe health, bottom-centre, only while locked on or in combat. */
     in_combat = game->lock_on ||
@@ -2671,14 +2754,27 @@ static void render_hud(const RenderView *view, const AldGame *game) {
         player->state == ALD_ACTOR_ATTACK;
     if (in_combat && enemy->state != ALD_ACTOR_DEAD &&
         player->state != ALD_ACTOR_DEAD) {
-        draw_text(context, text_center_x(monster_label), 200, HUD_TEXT_SLOT,
-            monster_label);
-        draw_ui_piece(72, 206, 176, 16, ALD_UI_CELL_U(ALD_UI_CELL_BOSS_COL),
-            ALD_UI_CELL_V(ALD_UI_CELL_BOSS_ROW));
-        draw_bar(context, 80, 210, 160, 4,
+        draw_text(context, text_center_x(monster_label), BOSS_LABEL_Y,
+            HUD_TEXT_SLOT, monster_label);
+        /* Recessed channel between the rails, behind the fill. */
+        draw_tile(context, BOSS_RAIL_X, BOSS_BACK_Y, BOSS_RAIL_W, BOSS_BACK_H,
+            HUD_BACK_SLOT, 20, 22, 28);
+        draw_tile(context, BOSS_RAIL_X, BOSS_RAIL_TOP_Y,
+            BOSS_RAIL_W, BOSS_RAIL_H, HUD_FILL_SLOT,
+            HUD_RAIL_R, HUD_RAIL_G, HUD_RAIL_B);
+        draw_tile(context, BOSS_RAIL_X, BOSS_RAIL_BOT_Y,
+            BOSS_RAIL_W, BOSS_RAIL_H, HUD_FILL_SLOT,
+            HUD_RAIL_R, HUD_RAIL_G, HUD_RAIL_B);
+        draw_bar(context, BOSS_FILL_X, BOSS_FILL_Y, BOSS_FILL_W, BOSS_FILL_H,
             enemy->health, enemy->max_health, 170, 40, 40);
-        draw_ui_piece(72, 222, 176, 8, ALD_UI_CELL_U(ALD_UI_CELL_DIVIDER_COL),
-            ALD_UI_CELL_V(ALD_UI_CELL_DIVIDER_ROW));
+        draw_ui_art(BOSS_FLOURISH_X, BOSS_FLOURISH_Y,
+            BOSS_FLOURISH_W, BOSS_FLOURISH_H,
+            ALD_UI_FLOURISH_RIGHT_U, ALD_UI_FLOURISH_RIGHT_V,
+            ALD_UI_FLOURISH_RIGHT_W, ALD_UI_FLOURISH_RIGHT_H, 0);
+        draw_ui_art(BOSS_FLOURISH_X + BOSS_FLOURISH_W, BOSS_FLOURISH_Y,
+            BOSS_FLOURISH_W, BOSS_FLOURISH_H,
+            ALD_UI_FLOURISH_RIGHT_U, ALD_UI_FLOURISH_RIGHT_V,
+            ALD_UI_FLOURISH_RIGHT_W, ALD_UI_FLOURISH_RIGHT_H, 1);
     }
 
     /* Area banner: fully visible for two seconds, then dithered out over the
