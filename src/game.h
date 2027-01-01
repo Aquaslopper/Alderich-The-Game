@@ -18,6 +18,12 @@
 #define ALD_ENEMY_RESPAWN 240
 #define ALD_HITSTOP_FRAMES 3
 
+/* One stride frame per 1.0 world unit of XZ travel (1.19.12).  A full
+ * 4-frame cycle therefore covers 4 world units, closely matching one leg
+ * cycle at PLAYER_SPEED (3.5 units/frame).  A power of two lets the compiler
+ * turn walk_distance / ALD_STRIDE_STEP into a shift, with no MIPS divide. */
+#define ALD_STRIDE_STEP 4096
+
 typedef enum {
     ALD_ACTOR_IDLE = 0,
     ALD_ACTOR_ATTACK,
@@ -54,6 +60,7 @@ typedef struct {
     int32_t roll_z;
     int32_t knock_x;            /* knockback velocity, 1.19.12 per frame */
     int32_t knock_z;
+    int32_t walk_distance;      /* accumulated XZ distance, 1.19.12 */
 } AldPlayer;
 
 typedef struct {
