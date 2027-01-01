@@ -170,7 +170,9 @@ typedef struct {
 } ScreenTri;
 
 /* A projected four-sided face emitted as ONE POLY_FT4/POLY_F4 (one gte_nclip
- * check) instead of two triangles (two primitives, two nclip checks). */
+ * check) instead of two triangles (two primitives, two nclip checks).
+ * Corners are stored in perimeter order (c0,c1,c2,c3); emit_quad swaps the
+ * 3rd/4th corners into PS1 strip order when writing the primitive. */
 typedef struct {
     int32_t x[4];
     int32_t y[4];
@@ -873,7 +875,14 @@ static int32_t outside_screen_quad(const ScreenQuad *quad) {
 }
 
 /* Emits one POLY_FT4 (textured) or POLY_F4 (flat) primitive for a projected
- * quad.  Returns 0 only when the packet buffer is full. */
+ * quad.  Returns 0 only when the packet buffer is full.
+ *
+ * PS1 quad primitives use strip (Z) order -- top-left, top-right,
+ * bottom-left, bottom-right -- NOT the perimeter loop order (c0,c1,c2,c3)
+ * that ScreenQuad is stored in.  The 3rd/4th corners are therefore swapped
+ * in setXY4/setUV4 below: corners are written (c0,c1,c3,c2) with their UVs
+ * following the same swap.  Writing perimeter order twists every quad into
+ * a bow-tie and flips/shears its texture. */
 static int32_t emit_quad(
     const MeshStyle *style, int32_t forced_slot, const AldMaterial *mat,
     const ScreenQuad *quad
@@ -906,13 +915,20 @@ static int32_t emit_quad(
         setXY4(
             polygon,
             quad->x[0], quad->y[0], quad->x[1], quad->y[1],
-            quad->x[2], quad->y[2], quad->x[3], quad->y[3]
+            quad->x[3], quad->y[3], quad->x[2], quad->y[2]
         );
+        /* UVs are raw VRAM coordinates: mask into the 64x64 texture page so
+         * a coordinate can never reach 64+ and spill into the adjacent page
+         * or framebuffer.  Values built by emit_projected_quad are already
+         * local 0..63 per face (see draw_floor_grid); this keeps that
+         * guarantee at the single emission point for every POLY_FT4. */
         setUV4(
             polygon,
-            quad->u[0], quad->v[0], quad->u[1], quad->v[1],
-            quad->u[2], quad->v[2], quad->u[3], quad->v[3]
+            quad->u[0] & 63, quad->v[0] & 63, quad->u[1] & 63, quad->v[1] & 63,
+            quad->u[3] & 63, quad->v[3] & 63, quad->u[2] & 63, quad->v[2] & 63
         );
+        /* 15-bit direct-colour page (tp = 2 from getTPage in
+         * upload_textures); direct colour has no CLUT, so clut stays 0. */
         polygon->tpage = texture_tpage[mat->texture];
         polygon->clut = 0;
     } else {
@@ -924,10 +940,11 @@ static int32_t emit_quad(
         }
         setPolyF4(polygon);
         setRGB0(polygon, r, g, b);
+        /* Same strip-order swap as POLY_FT4 above: (c0,c1,c3,c2). */
         setXY4(
             polygon,
             quad->x[0], quad->y[0], quad->x[1], quad->y[1],
-            quad->x[2], quad->y[2], quad->x[3], quad->y[3]
+            quad->x[3], quad->y[3], quad->x[2], quad->y[2]
         );
         if (style->translucent) {
             setSemiTrans(polygon, 1);
@@ -940,7 +957,12 @@ static int32_t emit_quad(
 /* A four-sided face whose corners were projected by the GTE: ONE emit and ONE
  * gte_nclip check (on the first corner triangle, which shares the quad's
  * winding) instead of two POLY_FT3 primitives with two nclip checks.  The OT
- * depth is the four-corner average, a shift instead of a division. */
+ * depth is the four-corner average, a shift instead of a division.
+ *
+ * UVs are assigned by corner *position* (0..3) below, never by vertex index,
+ * so callers that share vertices across faces/tiles (the floor grid) still
+ * sample local page UVs u,v in [0,63] on every quad -- never i*64 across
+ * tiles, which would spill past the 64x64 page at u >= 64 / v >= 64. */
 static int32_t emit_projected_quad(
     const MeshStyle *style, int32_t forced_slot, const AldMaterial *mat,
     const uint32_t *sxy, const int32_t *sz,
@@ -1361,6 +1383,9 @@ static void draw_floor_grid(const RenderView *view) {
                 (floor_sz[c] >= NEAR_CLIP) + (floor_sz[d] >= NEAR_CLIP);
 
             if (in_front == 4) {
+                /* a,b,c,d are shared grid vertices, but UVs come from their
+                 * corner positions, so this tile samples only local
+                 * u,v in [0,63] inside the cobble page. */
                 if (!emit_projected_quad(
                     style, 0, mat, floor_sxy, floor_sz, a, b, c, d,
                     floor_tile_shades[tile]
@@ -1904,10 +1929,11 @@ static void draw_lantern_motes(const RenderView *view, int32_t flicker) {
         setPolyF4(polygon);
         setRGB0(polygon, fr, fg, fb);
         setSemiTrans(polygon, 1);
+        /* PS1 strip order (TL, TR, BL, BR): swap the perimeter 3rd/4th. */
         setXY4(
             polygon,
             sx - half, sy - half, sx + half, sy - half,
-            sx + half, sy + half, sx - half, sy + half
+            sx - half, sy + half, sx + half, sy + half
         );
         emitted = 1;
     }
