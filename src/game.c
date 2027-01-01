@@ -575,6 +575,7 @@ static void update_enemy(AldGame *game) {
             enemy->position.z = ENEMY_START_Z;
             enemy->knock_x = 0;
             enemy->knock_z = 0;
+            enemy->walk_distance = 0;
             enemy->health = enemy->max_health;
             enemy->state = ALD_ACTOR_IDLE;
             enemy->cooldown = 60;
@@ -631,10 +632,17 @@ static void update_enemy(AldGame *game) {
         ald_normalize_xz(&dx, &dz, ENEMY_SPEED);
         enemy->position.x += dx;
         enemy->position.z += dz;
+        /* March cadence is distance driven, exactly like the hero's: the
+         * renderer strides the sentinel on ALD_STRIDE_STEP, so the legs can
+         * never outrun the ground it actually covers. */
+        enemy->walk_distance += ald_length_xz(dx, dz);
         resolve_enemy(game);
-    } else if (enemy->cooldown == 0) {
-        enemy->state = ALD_ACTOR_WINDUP;
-        enemy->state_time = ALD_ENEMY_WINDUP;
+    } else {
+        enemy->walk_distance = 0;
+        if (enemy->cooldown == 0) {
+            enemy->state = ALD_ACTOR_WINDUP;
+            enemy->state_time = ALD_ENEMY_WINDUP;
+        }
     }
 }
 
