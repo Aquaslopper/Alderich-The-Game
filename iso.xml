@@ -8,7 +8,7 @@
             publisher     = "CIRCLE_OF_SPHERES"
         />
         <directory_tree>
-            <file name="SYSTEM.CNF" type="data" source="system.cnf"/>
+            <file name="SYSTEM.CNF" type="data" source="${PROJECT_SOURCE_DIR}/system.cnf"/>
             <file name="ALDERICH.EXE" type="data" source="alderich.exe"/>
         </directory_tree>
     </track>

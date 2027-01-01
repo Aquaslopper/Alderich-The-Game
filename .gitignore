@@ -1,0 +1,6 @@
+build/
+__pycache__/
+*.py[cod]
+/alderich.exe
+/alderich.bin
+/alderich.cue

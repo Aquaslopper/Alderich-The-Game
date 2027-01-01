@@ -8,26 +8,56 @@ project(
 )
 
 set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 
-file(GLOB_RECURSE SOURCES
+file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS
     "src/*.c"
     "src/*.cpp"
     "src/*.s"
 )
-
-# Generates alderich.exe (bootable directly in PCSX-Redux)
-psn00bsdk_add_executable(alderich STATIC ${SOURCES})
-
-target_include_directories(alderich PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/generated
+file(GLOB ALDERICH_LORE_INPUTS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/*.json"
 )
 
-# Packages alderich.exe and assets into alderich.bin + alderich.cue
+# Generate a build-tree copy for the compiler.  The checked-in header under
+# src/generated is also kept so the source remains inspectable without Python.
+find_program(ALDERICH_PYTHON3 NAMES python3)
+set(ALDERICH_LORE_BUILD_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/lore_data.h")
+if(ALDERICH_PYTHON3)
+    add_custom_command(
+        OUTPUT "${ALDERICH_LORE_BUILD_HEADER}"
+        COMMAND "${ALDERICH_PYTHON3}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/json_to_c.py"
+                --data-dir "${CMAKE_CURRENT_SOURCE_DIR}/data"
+                --output "${ALDERICH_LORE_BUILD_HEADER}"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/json_to_c.py"
+            ${ALDERICH_LORE_INPUTS}
+        COMMENT "Compiling Alderich lore into fixed-size C records"
+        VERBATIM
+    )
+    add_custom_target(alderich_lore_data DEPENDS "${ALDERICH_LORE_BUILD_HEADER}")
+else()
+    message(WARNING "Python 3 not found; using the checked-in lore header")
+endif()
+
+# Generates alderich.exe (bootable directly in PCSX-Redux).
+psn00bsdk_add_executable(alderich STATIC ${SOURCES})
+if(ALDERICH_PYTHON3)
+    add_dependencies(alderich alderich_lore_data)
+endif()
+
+target_include_directories(alderich PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/generated"
+)
+
+# Packages alderich.exe and assets into alderich.bin + alderich.cue.
 psn00bsdk_add_cd_image(
     alderich_iso
     alderich
     iso.xml
-    DEPENDS alderich
+    DEPENDS alderich system.cnf
 )
