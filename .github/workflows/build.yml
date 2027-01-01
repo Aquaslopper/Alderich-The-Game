@@ -38,6 +38,12 @@ jobs:
       - name: Verify generated lore is current
         run: git diff --exit-code -- src/generated/lore_data.h
 
+      - name: Compile the canonical world atlas
+        run: python3 tools/sync_alderich.py compile --data-dir data/upstream --output src/generated/world_atlas_data.h
+
+      - name: Verify generated world atlas is current
+        run: git diff --exit-code -- src/generated/world_atlas_data.h
+
       - name: Build gothic sprite atlases (chroma key + PS1 CLUT quantizer)
         run: python3 tools/build_atlases.py
 
