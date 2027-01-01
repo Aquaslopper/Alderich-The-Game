@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Build-time chroma-key, margin trim, aspect-fit + PS1 4-bit CLUT quantizer.
 
-Inputs (committed AI-generated master sprite sheets in assets/atlases/):
+Inputs (committed master sprite sheets in assets/atlases/):
   hero_atlas.png        4x4 cells of 64x64   (#FF00FF chroma key)
   enemy_atlas.png       4x3 cells of 64x64   (#FF00FF chroma key)
   environment_atlas.png 4x4 cells of 64x64   (opaque, no chroma key)
+  overworld_atlas.png   4x4 cells of 64x64   (opaque; synthesized by
+                          tools/make_overworld_atlas.py, which paints the
+                          terrain grid on exact texel boundaries)
+  overworld_icons_atlas.png 4x1 cells of 64x64 (#FF00FF chroma key)
   fx_atlas.png          4x2 cells of 64x64   (#FF00FF chroma key)
   ui_atlas.png          2x2 cells of 128x64  (#FF00FF chroma key)
 
@@ -43,22 +47,27 @@ For every master sheet this tool:
      framing are visible in the PR.
 
 VRAM map (16-bit words; 1024 x 512 = 1 MiB total):
-  framebuffers   x=0..319,    y=0..479     (two 320x240 NTSC buffers)
-  16-bit tex      x=320..511, y=256..319   (procedural stone/iron/cloth)
-  BIOS font      x=960..1023, y=0..255     (FntLoad(960, 0))
-  environment    x=512..575,  y=0..255     (64 words x 256 lines, tp=0)
-  fx atlas       x=576..639,  y=0..255
-  ui atlas       x=640..703,  y=0..255
-  hero page a    x=704..767,  y=0..255
-  hero page b    x=768..831,  y=0..255
-  enemy page a   x=832..895,  y=0..255
-  enemy page b   x=896..959,  y=0..255
-  CLUTs          x=512,576,640,704,832, y=256 (16 words each)
+  framebuffers        x=0..319,    y=0..479     (two 320x240 NTSC buffers)
+  16-bit tex          x=320..511,  y=256..319   (procedural stone/iron/cloth)
+  BIOS font           x=960..1023, y=0..255     (FntLoad(960, 0))
+  overworld terrain   x=320..383,  y=0..255     (64 words x 256 lines, tp=0)
+  overworld icons     x=384..447,  y=0..255
+  environment         x=512..575,  y=0..255
+  fx atlas            x=576..639,  y=0..255
+  ui atlas            x=640..703,  y=0..255
+  hero page a         x=704..767,  y=0..255
+  hero page b         x=768..831,  y=0..255
+  enemy page a        x=832..895,  y=0..255
+  enemy page b        x=896..959,  y=0..255
+  CLUTs               x=512,576,640,704,720,736,832, y=256 (16 words each;
+                      overworld CLUTs live in the 720..751 gap because the
+                      16-bit textures own x=320..511 on that row)
 
-Total = 153600 (framebuffers) + 16384 (font) + 12288 (16-bit textures)
-      + 7*16384 (atlas pages) + 80 (CLUTs) = 297,056 words = 594,112 bytes,
-comfortably inside PS1's 1 MiB VRAM, and the whole right half x >= 512 is
-used for texture pages only.
+Total = 153600 (framebuffers) + 16384 (font) + 6144 (16-bit textures)
+      + 9*16384 (atlas pages) + 112 (CLUTs) = 323,696 words = 647,392 bytes,
+comfortably inside PS1's 1 MiB VRAM.  The right half x >= 512 holds the
+character/environment pages; the overworld pages sit in the free block at
+x=320..447, y=0..255, above the 16-bit procedural textures.
 """
 
 from __future__ import annotations
@@ -95,6 +104,10 @@ RGB5 = Tuple[int, int, int]
 #   layout : "grid"   -> frames keep their source grid on one page
 #            "frames" -> frames are packed sequentially over several pages
 #   vram_x : word x of page 0 (page n sits at vram_x + n * 64)
+#   clut_x : optional word x of the shared CLUT at y = 256 (defaults to
+#            vram_x).  The 16-bit procedural textures own x = 320..511 on
+#            that row, so sheets whose pages live at x = 320/384 move their
+#            CLUTs into the 720..751 gap instead.
 #   defines: semantic frame names emitted into the header
 #   regions: ((name, u, v, w, h), ...) authored artwork rects inside a cell,
 #            emitted as ALD_<SHEET>_<NAME>_U/_V/_W/_H for HUD pieces that are
@@ -144,6 +157,38 @@ ATLASES: Dict[str, dict] = {
             "COL_MOSSY_ASHLAR 2", "COL_RIVETED_SLAB 3",
             "ROW_FLOOR 0", "ROW_WALL 0", "ROW_TRIM 1", "ROW_WOOD_RELIEF 2",
             "ROW_STONEWORK 3",
+        ),
+    ),
+    "overworld": dict(
+        src=(4, 4, 64, 64),
+        cell=(64, 64),
+        chroma=False,
+        layout="grid",
+        vram_x=320,
+        clut_x=720,
+        defines=(
+            "COL_GRASS_A 0", "COL_GRASS_B 1",
+            "COL_FOREST_A 2", "COL_FOREST_B 3",
+            "COL_WATER_DEEP 0", "COL_WATER_SHALLOW 1",
+            "COL_WATER_FOAM 2", "COL_SHORE 3",
+            "COL_ROAD_A 0", "COL_ROAD_B 1",
+            "COL_ROAD_C 2", "COL_ROAD_D 3",
+            "COL_ROCK_A 0", "COL_ROCK_B 1",
+            "COL_ASH_A 2", "COL_ASH_B 3",
+            "ROW_LAND 0", "ROW_WATER 1", "ROW_ROAD 2", "ROW_ROCK 3",
+        ),
+    ),
+    "overworld_icons": dict(
+        src=(4, 1, 64, 64),
+        cell=(64, 64),
+        chroma=True,
+        layout="grid",
+        vram_x=384,
+        clut_x=736,
+        defines=(
+            "COL_ICON_TOWER 0", "COL_ICON_VILLAGE 1",
+            "COL_ICON_RUIN 2", "COL_ICON_PLAYER 3",
+            "ROW_ICON 0",
         ),
     ),
     "fx": dict(
@@ -420,6 +465,7 @@ class Sheet:
         self.chroma = spec["chroma"]
         self.layout = spec["layout"]
         self.vram_x = spec["vram_x"]
+        self.clut_x = spec.get("clut_x", spec["vram_x"])
         self.frames = cols * rows
         self.pages: List[List[Optional[RGB]]] = []
         self.frame_page = [0] * self.frames
@@ -746,7 +792,7 @@ def write_header(
         " * Page n is uploaded at word x=%d + n*%d, y=0 (tp=0), sharing one"
         % (sheet.vram_x, PAGE_WORDS_W),
         " * 16-colour CLUT at word x=%d, y=256.  Index 0 is transparent"
-        % sheet.vram_x,
+        % sheet.clut_x,
         " * 0x0000; the other 15 entries are 15-bit BGR values quantized from"
         " the master sheet.",
         " */",
@@ -765,7 +811,7 @@ def write_header(
         "#define ALD_%s_CLUT_COUNT %d" % (upper, CLUT_COUNT),
         "#define ALD_%s_VRAM_X %d" % (upper, sheet.vram_x),
         "#define ALD_%s_VRAM_Y 0" % upper,
-        "#define ALD_%s_CLUT_X %d" % (upper, sheet.vram_x),
+        "#define ALD_%s_CLUT_X %d" % (upper, sheet.clut_x),
         "#define ALD_%s_CLUT_Y 256" % upper,
         "#define ALD_%s_PAGE_STRIDE %d" % (upper, PAGE_WORDS_W),
         "",
