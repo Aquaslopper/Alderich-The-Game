@@ -1,0 +1,59 @@
+name: Alderich PS1 build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: PSn00bSDK NTSC build
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/lameguy64/psn00bsdk:latest
+      options: --user root
+    steps:
+      - name: Check out Alderich
+        uses: actions/checkout@v4
+
+      - name: Compile the sample lore
+        run: python3 tools/json_to_c.py --data-dir data --output src/generated/lore_data.h
+
+      - name: Verify generated lore is current
+        run: git diff --exit-code -- src/generated/lore_data.h
+
+      - name: Configure and build PS-EXE and CD image
+        shell: sh
+        run: |
+          set -eux
+          # Official images use /opt/psn00bsdk; retain an existing setting and
+          # support the other standard installation prefix as a fallback.
+          if [ -z "${PSN00BSDK_LIBS:-}" ]; then
+            for prefix in /opt/psn00bsdk /usr/local /usr/local/psn00bsdk; do
+              if [ -f "$prefix/lib/libpsn00b/cmake/sdk.cmake" ]; then
+                export PSN00BSDK_LIBS="$prefix/lib/libpsn00b"
+                break
+              fi
+            done
+          fi
+          : "${PSN00BSDK_LIBS:?PSn00bSDK libraries were not found}"
+          export PATH="/opt/psn00bsdk/bin:/usr/local/bin:$PATH"
+          command -v cmake
+          command -v mkpsxiso
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$PSN00BSDK_LIBS/cmake/sdk.cmake"
+          cmake --build build --parallel 2
+          test -s build/alderich.exe
+          test -s build/alderich.bin
+          test -s build/alderich.cue
+
+      - name: Upload playable PS1 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: alderich-psx-build
+          path: |
+            build/alderich.exe
+            build/alderich.bin
+            build/alderich.cue
+          if-no-files-found: error

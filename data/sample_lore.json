@@ -1,0 +1,80 @@
+{
+  "realm": "Alderich",
+  "towns": [
+    {
+      "id": "alderhelm",
+      "name": "Alderhelm",
+      "region": "Crownlands",
+      "type": "capital",
+      "population": 48000,
+      "atlas": { "x": 47, "y": 46 },
+      "description": "The white-stone capital beneath the Hill of Crowns."
+    }
+  ],
+  "monsters": [
+    {
+      "id": "grey-wind",
+      "name": "Grey Wind",
+      "category": "spirit",
+      "hd": 6,
+      "ac": 15,
+      "speed": 35,
+      "description": "A cold presence moving through the ruined courtyard."
+    },
+    {
+      "id": "hollow-dummy",
+      "name": "Hollow Dummy",
+      "category": "construct",
+      "hd": 4,
+      "ac": 12,
+      "speed": 20,
+      "description": "A practice guardian left beside the Far Lantern."
+    }
+  ],
+  "heroes": [
+    {
+      "id": "alderhelm-knight",
+      "name": "Alderhelm Knight",
+      "class": "Knight",
+      "sphere": "Body",
+      "oath": "Shield the weak, heed the Crown.",
+      "description": "A sworn blade of the realm."
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "far-lantern",
+      "name": "The Far Lantern",
+      "tier": "Lesser",
+      "type": "ward",
+      "power": "Burns with a low and steady light though its oil is long spent.",
+      "description": "A lantern brought across the western sea."
+    },
+    {
+      "id": "sunblade",
+      "name": "Sunblade",
+      "tier": "Greater",
+      "type": "weapon",
+      "power": "Burns with Solvar's light; bane of the undead.",
+      "description": "A sword that never dims."
+    }
+  ],
+  "factions": [
+    {
+      "id": "circle-spheres",
+      "name": "The Circle of the Spheres",
+      "type": "mage guild",
+      "alignment": "Neutral",
+      "leader": "Archmage Vell",
+      "description": "Chartered to govern the study of the nine spheres."
+    },
+    {
+      "id": "thornwood-wardens",
+      "name": "The Thornwood Wardens",
+      "type": "ranger order",
+      "alignment": "Neutral Good",
+      "leader": "Warden Cassa",
+      "description": "Keepers of the eastern forests."
+    }
+  ]
+}
