@@ -9,7 +9,7 @@
 #define PLAYER_START_Z ALD_FX(-180)
 #define ENEMY_START_Z ALD_FX(220)
 
-#define PLAYER_SPEED 14336              /* 3.5 units per frame */
+#define PLAYER_SPEED 9216               /* 2.25 units per frame */
 #define ROLL_SPEED ALD_FX(8)
 #define ENEMY_SPEED 5120                /* 1.25 units per frame */
 #define PLAYER_TURN_RATE 48

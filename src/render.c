@@ -10,6 +10,10 @@
 #include "lore.h"
 #include "world.h"
 #include "generated/hero_atlas.h"
+#include "generated/enemy_atlas.h"
+#include "generated/environment_atlas.h"
+#include "generated/fx_atlas.h"
+#include "generated/ui_atlas.h"
 
 #define OT_LENGTH 2048
 #define PACKET_WORDS 32768
@@ -54,11 +58,6 @@
  * game to 30 FPS; the budget for a locked 60 FPS is well under 220. */
 #define PROFILER_FRAME_SCANLINES 262
 
-/* Tiny actor details (visor slits, shield bosses, grips, tatters) cost a
- * full draw_mesh each and are sub-pixel past this view depth, so actor_part
- * skips them beyond it.  Depth is in GTE view units (centre[2]). */
-#define DETAIL_SKIP_DEPTH 1200
-
 /* Shared courtyard floor grid: 11x11 shared vertices, 100 textured quads,
  * instead of 100 draw_mesh calls (400 vertex transforms + 200 triangles). */
 #define FLOOR_GRID_N 11
@@ -81,11 +80,6 @@
 #define HUD_FILL_SLOT 1
 #define HUD_BACK_SLOT 2
 
-/* Actor rig pivots, in actor-local units. */
-#define BODY_PIVOT_Y (-60)
-#define SHOULDER_Y (-104)
-#define HIP_Y (-66)
-
 /* Sword swing (phase = frames since the attack began). */
 #define SWING_WINDUP_END 6
 #define SWING_STRIKE_END 12
@@ -101,7 +95,9 @@ enum {
     MAT_COBBLE = 0,
     MAT_ASHLAR,
     MAT_IRON,
-    MAT_CLOTH
+    MAT_CLOTH,
+    MAT_ENV_STONE,      /* environment page: ashlar cell */
+    MAT_ENV_ARCH        /* environment page: arch trim cell */
 };
 
 typedef struct {
@@ -130,6 +126,7 @@ typedef struct {
     int32_t texture;
     int32_t uv_offset;
     int32_t uv_span;
+    int32_t v_offset;
 } AldMaterial;
 
 typedef struct {
@@ -158,7 +155,6 @@ typedef struct {
     int32_t bias;
     int32_t translucent;    /* additive POLY_F3 (slash trails) */
     int32_t single_slot;    /* every face shares the mesh centre's OT slot */
-    int32_t detail;         /* tiny part: skipped beyond DETAIL_SKIP_DEPTH */
 } MeshStyle;
 
 typedef struct {
@@ -183,25 +179,6 @@ typedef struct {
     int32_t shade;
 } ScreenQuad;
 
-/* A whole-body pose: facing plus an optional somersault about the torso. */
-typedef struct {
-    AldVec3 base;
-    Mat3 yaw_m;
-    Mat3 tumble_m;
-    Mat3 body;          /* yaw * tumble */
-    int32_t has_tumble;
-    int32_t base_depth;     /* view depth of the actor base (centre[2]) */
-} ActorPose;
-
-/* A hinged limb: a swing matrix about a pivot in actor-local units. */
-typedef struct {
-    int32_t px;
-    int32_t py;
-    int32_t pz;
-    Mat3 m;
-    int32_t is_identity;    /* no swing: identity frame, skip the combine */
-} Limb;
-
 static RenderContext renderer;
 static MATRIX identity_matrix;
 static int32_t mesh_emitted;
@@ -222,16 +199,27 @@ static char area_banner[48];
  * hammered-iron and worn-cloth material shares one page: iron uses the left
  * half of the texture and cloth the right half. */
 static const int32_t texture_vram_x[3] = { 320, 384, 448 };
-static uint16_t texture_tpage[3];
+static uint16_t texture_tpage[4];
+static uint16_t texture_clut[4];
 static uint16_t hero_tpage;
 static uint16_t hero_clut;
+static uint16_t enemy_tpage;
+static uint16_t enemy_clut;
+static uint16_t env_tpage;
+static uint16_t env_clut;
+static uint16_t fx_tpage;
+static uint16_t fx_clut;
+static uint16_t ui_tpage;
+static uint16_t ui_clut;
 static uint32_t texture_words[(TEX_SIZE * TEX_SIZE) / 2];
 
-static const AldMaterial materials[4] = {
+static const AldMaterial materials[6] = {
     { 0, 0, 63 },   /* MAT_COBBLE: weathered flagstone */
     { 1, 0, 63 },   /* MAT_ASHLAR: dark ashlar brick */
     { 2, 0, 31 },   /* MAT_IRON: hammered iron */
-    { 2, 32, 31 }   /* MAT_CLOTH: worn cloth */
+    { 2, 32, 31, 0 },   /* MAT_CLOTH: worn cloth */
+    { 3, 128, 63, 0 },  /* MAT_ENV_STONE: environment ashlar */
+    { 3, 0, 63, 64 }    /* MAT_ENV_ARCH: environment arch trim */
 };
 
 /* Quad corners: u is 0 or the material span, v is 0 or 63. */
@@ -479,6 +467,25 @@ static void build_texture(int32_t kind) {
     }
 }
 
+/* Uploads one 4-bit atlas page (64 VRAM words wide) and its 16-entry CLUT,
+ * then returns the tpage and CLUT ids used by polygons.  Both rects are
+ * LoadImage-ed synchronously so the next upload can reuse the scratch state. */
+static void upload_atlas(
+    const uint16_t *words, int32_t vram_x, int32_t height,
+    const uint16_t *clut, int32_t clut_x, int32_t clut_y, int32_t clut_count,
+    uint16_t *tpage, uint16_t *clut_id
+) {
+    RECT rect;
+    setRECT(&rect, vram_x, 0, 64, height);
+    LoadImage(&rect, (const uint32_t *)words);
+    DrawSync(0);
+    *tpage = getTPage(0, 0, vram_x, 0);
+    setRECT(&rect, clut_x, clut_y, clut_count, 1);
+    LoadImage(&rect, (const uint32_t *)clut);
+    DrawSync(0);
+    *clut_id = getClut(clut_x, clut_y);
+}
+
 static void upload_textures(void) {
     int32_t i;
     RECT rect;
@@ -490,17 +497,27 @@ static void upload_textures(void) {
         DrawSync(0);
     }
 
-    /* 256x256 4-bit hero atlas (64 VRAM words wide x 256 lines, tp = 0). */
-    setRECT(&rect, ALD_HERO_VRAM_X, ALD_HERO_VRAM_Y, ALD_HERO_ATLAS_W / 4, ALD_HERO_ATLAS_H);
-    LoadImage(&rect, (const uint32_t *)ald_hero_atlas);
-    DrawSync(0);
-    hero_tpage = getTPage(0, 0, ALD_HERO_VRAM_X, ALD_HERO_VRAM_Y);
-
-    /* 16-colour CLUT (16 VRAM words wide x 1 line). */
-    setRECT(&rect, ALD_HERO_CLUT_X, ALD_HERO_CLUT_Y, ALD_HERO_CLUT_COUNT, 1);
-    LoadImage(&rect, (const uint32_t *)ald_hero_clut);
-    DrawSync(0);
-    hero_clut = getClut(ALD_HERO_CLUT_X, ALD_HERO_CLUT_Y);
+    /* Five 256x256 4-bit atlas pages (tp = 0), each 64 VRAM words wide at
+     * y = 0, with 16-entry CLUTs on the row at y = 256.  Layout and sizes
+     * are in src/generated/*_atlas.h; tools/build_atlases.py owns them. */
+    upload_atlas(ald_hero_atlas, ALD_HERO_VRAM_X, ALD_HERO_ATLAS_H,
+        ald_hero_clut, ALD_HERO_CLUT_X, ALD_HERO_CLUT_Y, ALD_HERO_CLUT_COUNT,
+        &hero_tpage, &hero_clut);
+    upload_atlas(ald_enemy_atlas, ALD_ENEMY_VRAM_X, ALD_ENEMY_ATLAS_H,
+        ald_enemy_clut, ALD_ENEMY_CLUT_X, ALD_ENEMY_CLUT_Y, ALD_ENEMY_CLUT_COUNT,
+        &enemy_tpage, &enemy_clut);
+    upload_atlas(ald_environment_atlas, ALD_ENVIRONMENT_VRAM_X, ALD_ENVIRONMENT_ATLAS_H,
+        ald_environment_clut, ALD_ENVIRONMENT_CLUT_X, ALD_ENVIRONMENT_CLUT_Y,
+        ALD_ENVIRONMENT_CLUT_COUNT, &env_tpage, &env_clut);
+    upload_atlas(ald_fx_atlas, ALD_FX_VRAM_X, ALD_FX_ATLAS_H,
+        ald_fx_clut, ALD_FX_CLUT_X, ALD_FX_CLUT_Y, ALD_FX_CLUT_COUNT,
+        &fx_tpage, &fx_clut);
+    upload_atlas(ald_ui_atlas, ALD_UI_VRAM_X, ALD_UI_ATLAS_H,
+        ald_ui_clut, ALD_UI_CLUT_X, ALD_UI_CLUT_Y, ALD_UI_CLUT_COUNT,
+        &ui_tpage, &ui_clut);
+    /* Static courtyard stonework samples the environment page. */
+    texture_tpage[3] = env_tpage;
+    texture_clut[3] = env_clut;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -732,17 +749,9 @@ static MeshStyle make_style(
     style.bias = bias;
     style.translucent = 0;
     style.single_slot = 0;
-    style.detail = 0;
     return style;
 }
 
-/* Marks a style as a tiny detail part that actor_part may skip at range. */
-static MeshStyle detail_style(MeshStyle style) {
-    style.detail = 1;
-    return style;
-}
-
-#define ST(material, r, g, b) make_style((material), (r), (g), (b), 0, BIAS_NONE)
 #define GLOW(r, g, b) make_style(MAT_NONE, (r), (g), (b), 1, BIAS_NONE)
 
 /* ------------------------------------------------------------------------ */
@@ -829,7 +838,7 @@ static int32_t emit_triangle(
             tri->u[0], tri->v[0], tri->u[1], tri->v[1], tri->u[2], tri->v[2]
         );
         polygon->tpage = texture_tpage[materials[style->material].texture];
-        polygon->clut = 0;
+        polygon->clut = texture_clut[materials[style->material].texture];
     } else {
         POLY_F3 *polygon = (POLY_F3 *)allocate_primitive(
             context, ot_index, sizeof(POLY_F3)
@@ -932,20 +941,17 @@ static int32_t emit_quad(
             quad->x[0], quad->y[0], quad->x[1], quad->y[1],
             quad->x[3], quad->y[3], quad->x[2], quad->y[2]
         );
-        /* UVs are raw VRAM coordinates: mask into the 64x64 texture page so
-         * a coordinate can never reach 64+ and spill into the adjacent page
-         * or framebuffer.  Values built by emit_projected_quad are already
-         * local 0..63 per face (see draw_floor_grid); this keeps that
-         * guarantee at the single emission point for every POLY_FT4. */
+        /* UVs are texel coordinates in the material's page: the cell offset
+         * (uv_offset / v_offset) plus the 0..63 face span, so at most 255. */
         setUV4(
             polygon,
-            quad->u[0] & 63, quad->v[0] & 63, quad->u[1] & 63, quad->v[1] & 63,
-            quad->u[3] & 63, quad->v[3] & 63, quad->u[2] & 63, quad->v[2] & 63
+            quad->u[0], quad->v[0], quad->u[1], quad->v[1],
+            quad->u[3], quad->v[3], quad->u[2], quad->v[2]
         );
-        /* 15-bit direct-colour page (tp = 2 from getTPage in
-         * upload_textures); direct colour has no CLUT, so clut stays 0. */
+        /* Procedural pages are 15-bit direct colour (clut 0); the environment
+         * page is 4-bit and carries its own CLUT. */
         polygon->tpage = texture_tpage[mat->texture];
-        polygon->clut = 0;
+        polygon->clut = texture_clut[mat->texture];
     } else {
         POLY_F4 *polygon = (POLY_F4 *)allocate_primitive(
             context, ot_index, sizeof(POLY_F4)
@@ -1004,7 +1010,7 @@ static int32_t emit_projected_quad(
         quad.x[p] = (int16_t)(sxy[indices[p]] & 0xFFFF);
         quad.y[p] = (int16_t)(sxy[indices[p]] >> 16);
         quad.u[p] = mat->uv_offset + (corner_u[p] ? mat->uv_span : 0);
-        quad.v[p] = corner_v[p] ? 63 : 0;
+        quad.v[p] = mat->v_offset + (corner_v[p] ? 63 : 0);
     }
     quad.depth = (sz[i0] + sz[i1] + sz[i2] + sz[i3]) >> 2;
     quad.shade = shade;
@@ -1038,11 +1044,11 @@ static int32_t emit_projected_triangle(
     tri.x[2] = (int16_t)(sxy[c] & 0xFFFF);
     tri.y[2] = (int16_t)(sxy[c] >> 16);
     tri.u[0] = mat->uv_offset + (corner_u[c0] ? mat->uv_span : 0);
-    tri.v[0] = corner_v[c0] ? 63 : 0;
+    tri.v[0] = mat->v_offset + (corner_v[c0] ? 63 : 0);
     tri.u[1] = mat->uv_offset + (corner_u[c1] ? mat->uv_span : 0);
-    tri.v[1] = corner_v[c1] ? 63 : 0;
+    tri.v[1] = mat->v_offset + (corner_v[c1] ? 63 : 0);
     tri.u[2] = mat->uv_offset + (corner_u[c2] ? mat->uv_span : 0);
-    tri.v[2] = corner_v[c2] ? 63 : 0;
+    tri.v[2] = mat->v_offset + (corner_v[c2] ? 63 : 0);
     tri.depth = (sz[a] + sz[b] + sz[c]) / 3;
     tri.shade = shade;
     return emit_triangle(style, forced_slot, &tri);
@@ -1071,7 +1077,7 @@ static int32_t emit_clipped_face(
         input[j].p.vz = ((mv->m[2][0] * v->vx + mv->m[2][1] * v->vy +
                           mv->m[2][2] * v->vz) >> 12) + mv->t[2];
         input[j].u = mat->uv_offset + (corner_u[j] ? mat->uv_span : 0);
-        input[j].v = corner_v[j] ? 63 : 0;
+        input[j].v = mat->v_offset + (corner_v[j] ? 63 : 0);
     }
 
     clipped_count = clip_near_polygon(input, count, clipped);
@@ -1345,6 +1351,7 @@ static void make_view_matrix(const RenderView *view, MATRIX *mv) {
 static SVECTOR floor_grid_verts[FLOOR_VERT_COUNT];
 static MeshStyle floor_tile_styles[FLOOR_TILE_COUNT];
 static uint8_t floor_tile_shades[FLOOR_TILE_COUNT];
+static uint8_t floor_tile_uv_u[FLOOR_TILE_COUNT];
 static uint32_t floor_sxy[FLOOR_VERT_COUNT];
 static int32_t floor_sz[FLOOR_VERT_COUNT];
 
@@ -1370,6 +1377,8 @@ static void build_floor_grid(void) {
                 MAT_COBBLE, tone, tone, tone + 4, 0, BIAS_FLOOR
             );
             floor_tile_shades[tile] = (uint8_t)shade;
+            /* Alternate the two environment flagstone cells (row 0). */
+            floor_tile_uv_u[tile] = (uint8_t)(((i ^ j) & 1) ? 64 : 0);
         }
     }
 }
@@ -1380,7 +1389,7 @@ static void build_floor_grid(void) {
  * Z-order (v00, v10, v01, v11), NOT perimeter order (v00, v10, v11, v01),
  * which would twist the tile into a bow-tie.  UVs follow the same Z-order:
  * (0,0), (63,0), (0,63), (63,63) -- u runs along grid i and v along grid j,
- * all local to the 64x64 cobble page (never i*64/j*64, which would read
+ * all local to the 64x64 environment flagstone cell (never i*64/j*64, which would read
  * past the page at u,v >= 64).
  *
  * This path is deliberately separate from emit_quad(): mesh faces arrive
@@ -1393,7 +1402,8 @@ static void build_floor_grid(void) {
  * beyond NEAR_CLIP, so no saturated behind-camera coordinates reach here. */
 static int32_t emit_floor_tile(
     const MeshStyle *style, const uint32_t *sxy, const int32_t *sz,
-    int32_t v00, int32_t v10, int32_t v01, int32_t v11, int32_t shade
+    int32_t v00, int32_t v10, int32_t v01, int32_t v11, int32_t shade,
+    int32_t uv_u
 ) {
     ScreenQuad bounds;
     POLY_FT4 *poly;
@@ -1440,9 +1450,9 @@ static int32_t emit_floor_tile(
     setPolyFT4(poly);
     setRGB0(poly, r, g, b);
     setXY4(poly, x00, y00, x10, y10, x01, y01, x11, y11);
-    setUV4(poly, 0, 0, 63, 0, 0, 63, 63, 63);
-    poly->tpage = texture_tpage[0];
-    poly->clut = 0;
+    setUV4(poly, uv_u, 0, uv_u + 63, 0, uv_u, 63, uv_u + 63, 63);
+    poly->tpage = env_tpage;
+    poly->clut = env_clut;
     ++mesh_emitted;
     return 1;
 }
@@ -1475,7 +1485,7 @@ static void draw_floor_grid(const RenderView *view) {
             }
             if (!emit_floor_tile(
                 &floor_tile_styles[tile], floor_sxy, floor_sz,
-                v00, v10, v01, v11, floor_tile_shades[tile]
+                v00, v10, v01, v11, floor_tile_shades[tile], floor_tile_uv_u[tile]
             )) {
                 return;
             }
@@ -1778,11 +1788,11 @@ static void build_static_courtyard(void) {
     int32_t i;
     int32_t k;
 
-    static_styles[SS_STONE] = make_style(MAT_ASHLAR, 118, 112, 116, 0, BIAS_NONE);
-    static_styles[SS_MERLON] = make_style(MAT_ASHLAR, 124, 118, 122, 0, BIAS_NONE);
-    static_styles[SS_RUBBLE] = make_style(MAT_ASHLAR, 110, 104, 108, 0, BIAS_NONE);
-    static_styles[SS_ARCH_L] = make_style(MAT_ASHLAR, 122, 114, 118, 0, BIAS_NONE);
-    static_styles[SS_ARCH_R] = make_style(MAT_ASHLAR, 116, 110, 114, 0, BIAS_NONE);
+    static_styles[SS_STONE] = make_style(MAT_ENV_STONE, 118, 112, 116, 0, BIAS_NONE);
+    static_styles[SS_MERLON] = make_style(MAT_ENV_STONE, 124, 118, 122, 0, BIAS_NONE);
+    static_styles[SS_RUBBLE] = make_style(MAT_ENV_STONE, 110, 104, 108, 0, BIAS_NONE);
+    static_styles[SS_ARCH_L] = make_style(MAT_ENV_ARCH, 122, 114, 118, 0, BIAS_NONE);
+    static_styles[SS_ARCH_R] = make_style(MAT_ENV_ARCH, 116, 110, 114, 0, BIAS_NONE);
     static_styles[SS_IRON_POST] = make_style(MAT_IRON, 100, 96, 96, 0, BIAS_NONE);
     static_styles[SS_IRON_ROOF] = make_style(MAT_IRON, 104, 100, 104, 0, BIAS_NONE);
     static_styles[SS_IRON_FINIAL] = make_style(MAT_IRON, 110, 104, 104, 0, BIAS_NONE);
@@ -1943,223 +1953,161 @@ static void draw_static_courtyard(const RenderView *view) {
     }
 }
 
-/* The Far Lantern halo as 4 screen-aligned additive POLY_F4 motes (two bright
- * inner, two dim outer), replacing 12 separate 3D halo boxes (12 draw_mesh
- * calls).  Mote centres sit at fixed offsets along the camera axes from the
- * lamp, so the halo reads the same from any viewpoint; one depth division is
- * shared by all four motes.  The additive draw mode packet is inserted after
- * the motes in their OT slot so it executes immediately before them. */
-static void draw_lantern_motes(const RenderView *view, int32_t flicker) {
-    static const int32_t mote_dx[4] = { -38, 38, 0, 0 };
-    static const int32_t mote_dy[4] = { 0, 0, -52, 52 };
-    static const int32_t mote_half[4] = { 6, 6, 9, 9 };
-    AldVec3 lamp;
-    int32_t centre[3];
-    int32_t scale12;
-    int32_t slot;
-    int32_t emitted = 0;
-    int32_t k;
+/* A texel rectangle of one atlas cell, as POLY_FT4 UV coordinates. */
+typedef struct {
+    uint8_t u0;
+    uint8_t v0;
+    uint8_t u1;
+    uint8_t v1;
+    uint16_t tpage;
+    uint16_t clut;
+} SpriteCell;
 
-    lamp.x = ALD_FX(ALD_LANTERN_X);
-    lamp.y = ALD_FX(-170);
-    lamp.z = ALD_FX(ALD_LANTERN_Z);
-    view_offset(view, &lamp, centre);
-    if (centre[2] < NEAR_CLIP || centre[2] > FOG_FAR) {
-        return;
-    }
-    scale12 = (PROJECTION_DISTANCE << 12) / centre[2];
-    slot = depth_to_ot(centre[2] + BIAS_EFFECT);
-
-    for (k = 0; k < 4; ++k) {
-        int32_t r = k < 2 ? 255 : 150;
-        int32_t g = k < 2 ? flicker : flicker >> 1;
-        int32_t b = k < 2 ? 60 : 40;
-        int32_t sx = ALD_SCREEN_W / 2 +
-            (((centre[0] + mote_dx[k]) * scale12) >> 12);
-        int32_t sy = ALD_SCREEN_H / 2 +
-            (((centre[1] + mote_dy[k]) * scale12) >> 12);
-        int32_t half = (mote_half[k] * scale12) >> 12;
-        uint8_t fr;
-        uint8_t fg;
-        uint8_t fb;
-        POLY_F4 *polygon;
-
-        if (half < 1) {
-            half = 1;
-        }
-        if (sx + half < 0 || sx - half >= ALD_SCREEN_W ||
-            sy + half < 0 || sy - half >= ALD_SCREEN_H) {
-            continue;
-        }
-        fog_shade(centre[2], 255, 1, r, g, b, &fr, &fg, &fb);
-        polygon = (POLY_F4 *)allocate_primitive(
-            &renderer, slot, sizeof(POLY_F4)
-        );
-        if (polygon == NULL) {
-            break;
-        }
-        setPolyF4(polygon);
-        setRGB0(polygon, fr, fg, fb);
-        setSemiTrans(polygon, 1);
-        /* PS1 strip order (TL, TR, BL, BR): swap the perimeter 3rd/4th. */
-        setXY4(
-            polygon,
-            sx - half, sy - half, sx + half, sy - half,
-            sx - half, sy + half, sx + half, sy + half
-        );
-        emitted = 1;
-    }
-
-    if (emitted) {
-        DR_TPAGE *mode = (DR_TPAGE *)allocate_primitive(
-            &renderer, slot, sizeof(DR_TPAGE)
-        );
-        if (mode != NULL) {
-            setDrawTPage(mode, 1, 1, getTPage(0, 1, 0, 0));
-        }
-    }
+static void sprite_cell_set(
+    SpriteCell *cell, uint16_t tpage, uint16_t clut,
+    int32_t u, int32_t v, int32_t w, int32_t h
+) {
+    cell->u0 = (uint8_t)u;
+    cell->v0 = (uint8_t)v;
+    cell->u1 = (uint8_t)(u + w - 1);
+    cell->v1 = (uint8_t)(v + h - 1);
+    cell->tpage = tpage;
+    cell->clut = clut;
 }
 
-static void draw_lantern(const RenderView *view, int32_t flicker) {
+/* A camera-facing cylindrical billboard textured from an atlas cell.  base is
+ * the bottom centre in fixed-point world space; the quad rises `height` units
+ * from it and spans `half_w` units either side along the camera's right axis.
+ * Emitted as ONE POLY_FT4 in PS1 strip order (TL, TR, BL, BR). */
+static int32_t draw_billboard(
+    const RenderView *view, const AldVec3 *base, int32_t half_w, int32_t height,
+    const SpriteCell *cell, int32_t flip_u, int32_t r, int32_t g, int32_t b,
+    int32_t bias
+) {
+    int32_t cam_pos[3];
+    int32_t dx = (view->axis.m[0][0] * half_w) >> 12;
+    int32_t dz = (view->axis.m[0][2] * half_w) >> 12;
+    MATRIX mv;
+    SVECTOR verts[4];
+    uint32_t sxy[4];
+    int32_t sz[4];
+    int32_t depth;
+    uint8_t fr;
+    uint8_t fg;
+    uint8_t fb;
+    uint8_t u0;
+    uint8_t u1;
+    uint8_t v0;
+    uint8_t v1;
+    POLY_FT4 *poly;
+    int32_t i;
+    int32_t j;
+
+    view_offset(view, base, cam_pos);
+    for (i = 0; i < 3; ++i) {
+        for (j = 0; j < 3; ++j) {
+            mv.m[i][j] = (int16_t)view->axis.m[i][j];
+        }
+        mv.t[i] = cam_pos[i];
+    }
+    gte_SetRotMatrix(&mv);
+    gte_SetTransMatrix(&mv);
+
+    verts[0].vx = (int16_t)(-dx); verts[0].vy = (int16_t)(-height);
+    verts[0].vz = (int16_t)(-dz); verts[0].pad = 0;
+    verts[1].vx = (int16_t)(dx);  verts[1].vy = (int16_t)(-height);
+    verts[1].vz = (int16_t)(dz);  verts[1].pad = 0;
+    verts[2].vx = (int16_t)(-dx); verts[2].vy = 0;
+    verts[2].vz = (int16_t)(-dz); verts[2].pad = 0;
+    verts[3].vx = (int16_t)(dx);  verts[3].vy = 0;
+    verts[3].vz = (int16_t)(dz);  verts[3].pad = 0;
+
+    gte_ldv3(&verts[0], &verts[1], &verts[2]);
+    gte_rtpt();
+    gte_stsxy3(&sxy[0], &sxy[1], &sxy[2]);
+    gte_stsz3(&sz[0], &sz[1], &sz[2]);
+
+    gte_ldv0(&verts[3]);
+    gte_rtps();
+    gte_stsxy(&sxy[3]);
+    gte_stsz(&sz[3]);
+
+    if (sz[0] < NEAR_CLIP || sz[1] < NEAR_CLIP ||
+        sz[2] < NEAR_CLIP || sz[3] < NEAR_CLIP) {
+        return 0;
+    }
+    depth = (sz[0] + sz[1] + sz[2] + sz[3]) >> 2;
+    fog_shade(depth, 255, 0, r, g, b, &fr, &fg, &fb);
+
+    poly = (POLY_FT4 *)allocate_primitive(
+        &renderer, depth_to_ot(depth + bias), sizeof(POLY_FT4)
+    );
+    if (poly == NULL) {
+        return 0;
+    }
+    setPolyFT4(poly);
+    setRGB0(poly, fr, fg, fb);
+    setXY4(
+        poly,
+        (int16_t)(sxy[0] & 0xFFFF), (int16_t)(sxy[0] >> 16),
+        (int16_t)(sxy[1] & 0xFFFF), (int16_t)(sxy[1] >> 16),
+        (int16_t)(sxy[2] & 0xFFFF), (int16_t)(sxy[2] >> 16),
+        (int16_t)(sxy[3] & 0xFFFF), (int16_t)(sxy[3] >> 16)
+    );
+    u0 = cell->u0;
+    u1 = cell->u1;
+    v0 = cell->v0;
+    v1 = cell->v1;
+    if (flip_u) {
+        uint8_t tmp = u0;
+        u0 = u1;
+        u1 = tmp;
+    }
+    setUV4(poly, u0, v0, u1, v0, u0, v1, u1, v1);
+    poly->tpage = cell->tpage;
+    poly->clut = cell->clut;
+    ++mesh_emitted;
+    return 1;
+}
+
+/* The Far Lantern flame: an animated fx_atlas billboard above the lamp glass.
+ * It replaces the additive halo motes; the lamp prism itself is unchanged. */
+static void draw_lantern(const RenderView *view, int32_t flicker, int32_t flame_frame) {
+    AldVec3 base;
+    SpriteCell cell;
+
     /* Plinth, post, roof and finial are baked into the static mesh; only the
-     * glowing lamp glass (flickering) and its billboard halo are per-frame. */
+     * glowing lamp glass (flickering) and its flame are per-frame. */
     draw_prism(
         view, ALD_LANTERN_X, -170, ALD_LANTERN_Z, 0, 0, 0, 21, 21, 17, 17, 28,
         make_style(MAT_NONE, 255, flicker, 65, 1, BIAS_NONE)
     );
-    draw_lantern_motes(view, flicker);
+
+    base.x = ALD_FX(ALD_LANTERN_X);
+    base.y = ALD_FX(-166);
+    base.z = ALD_FX(ALD_LANTERN_Z);
+    sprite_cell_set(
+        &cell, fx_tpage, fx_clut,
+        ALD_FX_CELL_U(ALD_FX_COL_FLAME0 + flame_frame), ALD_FX_CELL_V(ALD_FX_ROW_FLAME),
+        ALD_FX_CELL_W, ALD_FX_CELL_H
+    );
+    draw_billboard(view, &base, 24, 56, &cell, 0, 136, 128, 120, BIAS_EFFECT);
 }
 
 static void draw_courtyard(const RenderView *view, const AldGame *game) {
     int32_t flicker = 190 + (int32_t)((game->frame >> 3) & 31);
+    int32_t flame_frame = (int32_t)((game->frame >> 2) & 3);
 
-    /* Batched shared-vertex floor grid (100 POLY_FT4), then the pre-baked
-     * static stonework chunks, then the dynamic lantern glow. */
+    /* Batched shared-vertex floor grid (100 POLY_FT4 environment flagstones),
+     * then the pre-baked static stonework chunks, then the dynamic lantern. */
     draw_floor_grid(view);
     draw_static_courtyard(view);
-    draw_lantern(view, flicker);
+    draw_lantern(view, flicker, flame_frame);
 }
 
 /* ------------------------------------------------------------------------ */
 /* Actors                                                                   */
 /* ------------------------------------------------------------------------ */
-
-static void pose_init(
-    ActorPose *pose, const AldVec3 *base, int32_t facing, int32_t tumble
-) {
-    pose->base = *base;
-    pose->base_depth = 0;
-    mat_rot_y(&pose->yaw_m, facing);
-    if (tumble != 0) {
-        mat_rot_x(&pose->tumble_m, tumble);
-        mat_mul(&pose->yaw_m, &pose->tumble_m, &pose->body);
-        pose->has_tumble = 1;
-    } else {
-        /* The common case: body is just the yaw, no 3x3 combine needed. */
-        mat_identity(&pose->tumble_m);
-        pose->body = pose->yaw_m;
-        pose->has_tumble = 0;
-    }
-}
-
-/* Records the actor base depth (centre[2]) once per actor per frame so
- * actor_part can skip tiny detail parts beyond DETAIL_SKIP_DEPTH. */
-static void pose_measure_depth(ActorPose *pose, const RenderView *view) {
-    int32_t centre[3];
-    view_offset(view, &pose->base, centre);
-    pose->base_depth = centre[2];
-}
-
-/* Swing = yaw then pitch, about a pivot in actor-local units.  Positive pitch
- * tips the limb's forward (+Z) end up; positive yaw swings it toward +X. */
-static void limb_make(
-    Limb *limb, int32_t px, int32_t py, int32_t pz,
-    int32_t swing_yaw, int32_t swing_pitch
-) {
-    limb->px = px;
-    limb->py = py;
-    limb->pz = pz;
-    /* Most limbs swing on one axis only (and idle limbs not at all): build
-     * the rotation directly instead of two rotations plus a 3x3 combine. */
-    if (swing_yaw == 0 && swing_pitch == 0) {
-        mat_identity(&limb->m);
-        limb->is_identity = 1;
-    } else if (swing_yaw == 0) {
-        mat_rot_x(&limb->m, swing_pitch);
-        limb->is_identity = 0;
-    } else if (swing_pitch == 0) {
-        mat_rot_y(&limb->m, swing_yaw);
-        limb->is_identity = 0;
-    } else {
-        Mat3 ry;
-        Mat3 rx;
-        mat_rot_y(&ry, swing_yaw);
-        mat_rot_x(&rx, swing_pitch);
-        mat_mul(&ry, &rx, &limb->m);
-        limb->is_identity = 0;
-    }
-}
-
-/* One body part.  (x, y, z) is its centre in actor-local units; the prism is
- * (tx, tz) wide at the top and (bx, bz) at the bottom.  The part is swung by
- * its limb (if any), tumbled about the torso, then turned to face the way the
- * actor faces.  own_pitch tips the part itself (used to lay a blade along Z). */
-static void actor_part(
-    const RenderView *view, const ActorPose *pose, const Limb *limb,
-    int32_t own_pitch, int32_t x, int32_t y, int32_t z,
-    int32_t tx, int32_t tz, int32_t bx, int32_t bz, int32_t hy,
-    MeshStyle style
-) {
-    int32_t v[3];
-    int32_t rel[3];
-    int32_t t[3];
-    int32_t out[3];
-    Mat3 frame;
-    Mat3 own;
-    Mat3 rotation;
-    const Mat3 *base_rotation = &pose->body;
-    AldVec3 position;
-
-    if (style.detail && pose->base_depth > DETAIL_SKIP_DEPTH) {
-        return;
-    }
-    v[0] = x;
-    v[1] = y;
-    v[2] = z;
-    if (limb != NULL && !limb->is_identity) {
-        rel[0] = x - limb->px;
-        rel[1] = y - limb->py;
-        rel[2] = z - limb->pz;
-        mat_vec(&limb->m, rel, t);
-        v[0] = limb->px + t[0];
-        v[1] = limb->py + t[1];
-        v[2] = limb->pz + t[2];
-        mat_mul(&pose->body, &limb->m, &frame);
-        base_rotation = &frame;
-    }
-    if (pose->has_tumble) {
-        rel[0] = v[0];
-        rel[1] = v[1] - BODY_PIVOT_Y;
-        rel[2] = v[2];
-        mat_vec(&pose->tumble_m, rel, t);
-        v[0] = t[0];
-        v[1] = BODY_PIVOT_Y + t[1];
-        v[2] = t[2];
-    }
-    mat_vec(&pose->yaw_m, v, out);
-
-    position.x = pose->base.x + ALD_FX(out[0]);
-    position.y = pose->base.y + ALD_FX(out[1]);
-    position.z = pose->base.z + ALD_FX(out[2]);
-
-    if (own_pitch != 0) {
-        mat_rot_x(&own, own_pitch);
-        mat_mul(base_rotation, &own, &rotation);
-        draw_prism_at(view, &position, &rotation, tx, tz, bx, bz, hy, &style);
-    } else {
-        draw_prism_at(view, &position, base_rotation, tx, tz, bx, bz, hy, &style);
-    }
-}
 
 /* Yaw of the sword arm over the swing: wind back to the right, cut across to
  * the left, then recover.  phase = frames since the attack began. */
@@ -2235,31 +2183,29 @@ static void draw_slash_arc(
     }
 }
 
+/* Hero billboard: 96 x 96 so the square 64x64 cells keep their aspect. */
+#define HERO_HALF_W 48
+#define HERO_HEIGHT 96
+
+/* Hollow Sentinel billboard: 72 x 136 (2.5D cylinder, per the PR spec). */
+#define ENEMY_HALF_W 36
+#define ENEMY_HEIGHT 136
+#define ENEMY_DEATH_FRAMES 60       /* crumble + heap, then the body is gone */
+#define ENEMY_OVERHEAD_FRAMES 12    /* last windup frames, raised overhead */
+#define ENEMY_SLAM_FRAMES 6         /* first recovery frames, the ground slam */
+#define ENEMY_MARCH_DISTANCE ALD_FX(110)
+
 static void draw_player(const RenderView *view, const AldGame *game) {
     const AldPlayer *player = &game->player;
     int32_t rel_angle = ald_angle_wrap(player->facing - game->camera_yaw);
     int32_t dir;
     int32_t flip_u = 0;
     int32_t row;
-    int32_t col;
+    int32_t col = ALD_HERO_COL_IDLE;
     int32_t phase = -1;
-    int32_t half_w = 32;
-    int32_t dx = (view->axis.m[0][0] * half_w) >> 12;
-    int32_t dz = (view->axis.m[0][2] * half_w) >> 12;
-    int32_t cam_pos[3];
-    MATRIX mv;
-    SVECTOR verts[4];
-    uint32_t sxy[4];
-    int32_t sz[4];
-    int32_t depth;
-    uint8_t r;
-    uint8_t g;
-    uint8_t b;
-    uint8_t u0;
-    uint8_t u1;
-    uint8_t v0;
-    uint8_t v1;
-    POLY_FT4 *poly;
+    SpriteCell cell;
+    /* Walk cycle: idle is not in the loop; walk 1-2-3-2 (ping-pong). */
+    static const int32_t walk_cycle[4] = { 1, 2, 3, 2 };
 
     if (rel_angle < 512 || rel_angle >= 3584) {
         dir = ALD_HERO_DIR_NORTH;
@@ -2273,104 +2219,33 @@ static void draw_player(const RenderView *view, const AldGame *game) {
     }
 
     row = dir;
-    if (player->state == ALD_ACTOR_DEAD) {
-        row = ALD_HERO_ROW_EXTRA;
-        col = ALD_HERO_COL_DEAD;
-    } else if (player->state == ALD_ACTOR_HURT) {
-        row = ALD_HERO_ROW_EXTRA;
-        col = ALD_HERO_COL_HURT;
-    } else if (player->state == ALD_ACTOR_ROLL) {
-        row = ALD_HERO_ROW_EXTRA;
-        col = (player->state_time > (ALD_ROLL_DURATION / 2)) ?
-            ALD_HERO_COL_ROLL0 : ALD_HERO_COL_ROLL1;
+    if (player->state == ALD_ACTOR_DEAD || player->state == ALD_ACTOR_HURT ||
+        player->state == ALD_ACTOR_ROLL) {
+        row = ALD_HERO_ROW_COMBAT;
+        col = ALD_HERO_COL_ROLL_HURT;
     } else if (player->state == ALD_ACTOR_ATTACK) {
         phase = ald_clamp(ALD_ATTACK_DURATION - player->state_time, 0, ALD_ATTACK_DURATION);
         if (phase < SWING_WINDUP_END) {
-            col = ALD_HERO_COL_SLASH0;
+            row = ALD_HERO_ROW_COMBAT;
+            col = ALD_HERO_COL_WINDUP;
         } else if (phase < SWING_STRIKE_END) {
-            col = ALD_HERO_COL_SLASH1;
-        } else {
-            row = ALD_HERO_ROW_EXTRA;
-            col = ALD_HERO_COL_SLASH2;
+            row = ALD_HERO_ROW_COMBAT;
+            col = ALD_HERO_COL_SLASH;
         }
+        /* Recovery: back to the movement row's idle pose. */
     } else if (player->state == ALD_ACTOR_GUARD) {
-        row = ALD_HERO_ROW_EXTRA;
-        if (dir == ALD_HERO_DIR_NORTH) {
-            col = ALD_HERO_COL_GUARD_NORTH;
-        } else if (dir == ALD_HERO_DIR_SOUTH) {
-            col = ALD_HERO_COL_GUARD_SOUTH;
-        } else {
-            col = ALD_HERO_COL_GUARD_EAST;
-        }
+        row = ALD_HERO_ROW_COMBAT;
+        col = ALD_HERO_COL_GUARD;
     } else if (game->player_moving) {
-        col = ALD_HERO_COL_WALK0 + ((player->walk_distance / ALD_STRIDE_STEP) & 3);
-    } else {
-        col = ALD_HERO_COL_IDLE0;
+        col = walk_cycle[(player->walk_distance / ALD_STRIDE_STEP) & 3];
     }
 
-    view_offset(view, &player->position, cam_pos);
-    {
-        int32_t i;
-        int32_t j;
-        for (i = 0; i < 3; ++i) {
-            for (j = 0; j < 3; ++j) {
-                mv.m[i][j] = (int16_t)view->axis.m[i][j];
-            }
-            mv.t[i] = cam_pos[i];
-        }
-    }
-    gte_SetRotMatrix(&mv);
-    gte_SetTransMatrix(&mv);
-
-    /* Y-axis-aligned cylindrical billboard: 64 wide x 128 tall, feet at y=0. */
-    verts[0].vx = (int16_t)(-dx); verts[0].vy = -128; verts[0].vz = (int16_t)(-dz); verts[0].pad = 0;
-    verts[1].vx = (int16_t)(dx);  verts[1].vy = -128; verts[1].vz = (int16_t)(dz);  verts[1].pad = 0;
-    verts[2].vx = (int16_t)(-dx); verts[2].vy = 0;    verts[2].vz = (int16_t)(-dz); verts[2].pad = 0;
-    verts[3].vx = (int16_t)(dx);  verts[3].vy = 0;    verts[3].vz = (int16_t)(dz);  verts[3].pad = 0;
-
-    gte_ldv3(&verts[0], &verts[1], &verts[2]);
-    gte_rtpt();
-    gte_stsxy3(&sxy[0], &sxy[1], &sxy[2]);
-    gte_stsz3(&sz[0], &sz[1], &sz[2]);
-
-    gte_ldv0(&verts[3]);
-    gte_rtps();
-    gte_stsxy(&sxy[3]);
-    gte_stsz(&sz[3]);
-
-    if (sz[0] >= NEAR_CLIP && sz[1] >= NEAR_CLIP &&
-        sz[2] >= NEAR_CLIP && sz[3] >= NEAR_CLIP) {
-        depth = (sz[0] + sz[1] + sz[2] + sz[3]) >> 2;
-        fog_shade(depth, 255, 0, 128, 128, 128, &r, &g, &b);
-
-        poly = (POLY_FT4 *)allocate_primitive(
-            &renderer, depth_to_ot(depth), sizeof(POLY_FT4)
-        );
-        if (poly != NULL) {
-            setPolyFT4(poly);
-            setRGB0(poly, r, g, b);
-            setXY4(
-                poly,
-                (int16_t)(sxy[0] & 0xFFFF), (int16_t)(sxy[0] >> 16),
-                (int16_t)(sxy[1] & 0xFFFF), (int16_t)(sxy[1] >> 16),
-                (int16_t)(sxy[2] & 0xFFFF), (int16_t)(sxy[2] >> 16),
-                (int16_t)(sxy[3] & 0xFFFF), (int16_t)(sxy[3] >> 16)
-            );
-            u0 = (uint8_t)ALD_HERO_CELL_U(col);
-            u1 = (uint8_t)ALD_HERO_U1(col);
-            v0 = (uint8_t)ALD_HERO_CELL_V(row);
-            v1 = (uint8_t)ALD_HERO_V1(row);
-            if (flip_u) {
-                uint8_t tmp = u0;
-                u0 = u1;
-                u1 = tmp;
-            }
-            setUV4(poly, u0, v0, u1, v0, u0, v1, u1, v1);
-            poly->tpage = hero_tpage;
-            poly->clut = hero_clut;
-            ++mesh_emitted;
-        }
-    }
+    sprite_cell_set(
+        &cell, hero_tpage, hero_clut,
+        ALD_HERO_CELL_U(col), ALD_HERO_CELL_V(row), ALD_HERO_CELL_W, ALD_HERO_CELL_H
+    );
+    draw_billboard(view, &player->position, HERO_HALF_W, HERO_HEIGHT, &cell,
+        flip_u, 128, 128, 128, BIAS_NONE);
 
     if (phase >= 0) {
         draw_slash_arc(view, player, phase);
@@ -2379,64 +2254,79 @@ static void draw_player(const RenderView *view, const AldGame *game) {
 
 static void draw_enemy(const RenderView *view, const AldGame *game) {
     const AldEnemy *enemy = &game->enemy;
-    int32_t walk = (isin((int32_t)((game->frame * 18) & (ALD_ANGLE_FULL - 1))) >> 4);
-    int32_t strike_pitch = 0;
-    int32_t r = 104;
-    int32_t g = 96;
-    int32_t b = 100;
-    ActorPose pose;
-    Limb left_leg;
-    Limb right_leg;
-    Limb left_arm;
-    Limb right_arm;
+    int32_t rel_angle = ald_angle_wrap(enemy->facing - game->camera_yaw);
+    int32_t dx = game->player.position.x - enemy->position.x;
+    int32_t dz = game->player.position.z - enemy->position.z;
+    int32_t adx = dx < 0 ? -dx : dx;
+    int32_t adz = dz < 0 ? -dz : dz;
+    int32_t approaching = (adx + adz) > ENEMY_MARCH_DISTANCE;
+    int32_t flip_u = 0;
+    int32_t row = ALD_ENEMY_ROW_FRONT;
+    int32_t col;
+    int32_t elapsed;
+    int32_t tint_r = 128;
+    int32_t tint_g = 128;
+    int32_t tint_b = 128;
+    SpriteCell cell;
+
+    /* Facing relative to the camera: the sheet has Front, Away and Right
+     * views; the left side is the Right view mirrored (UV flip). */
+    if (rel_angle < 512 || rel_angle >= 3584) {
+        col = ALD_ENEMY_COL_IDLE_BACK;
+    } else if (rel_angle < 1536) {
+        col = ALD_ENEMY_COL_IDLE_RIGHT;
+    } else if (rel_angle < 2560) {
+        col = ALD_ENEMY_COL_IDLE_FRONT;
+    } else {
+        col = ALD_ENEMY_COL_IDLE_RIGHT;
+        flip_u = 1;
+    }
 
     if (enemy->state == ALD_ACTOR_DEAD) {
-        return;
-    }
-    if (enemy->state == ALD_ACTOR_HURT && (enemy->state_time & 2)) {
-        r = 200;
-        g = 90;
-        b = 80;
-    }
-    if (enemy->state == ALD_ACTOR_WINDUP) {
-        /* Haul the weapon overhead. */
-        strike_pitch = (ALD_ENEMY_WINDUP - enemy->state_time) * 40;
+        elapsed = ALD_ENEMY_RESPAWN - enemy->state_time;
+        if (elapsed >= ENEMY_DEATH_FRAMES) {
+            return;
+        }
+        row = ALD_ENEMY_ROW_DEATH;
+        if (elapsed < 12) {
+            col = ALD_ENEMY_COL_CRUMBLE_A;
+        } else if (elapsed < 24) {
+            col = ALD_ENEMY_COL_CRUMBLE_B;
+        } else {
+            col = ALD_ENEMY_COL_COLLAPSE;
+        }
+    } else if (enemy->state == ALD_ACTOR_HURT) {
+        row = ALD_ENEMY_ROW_DEATH;
+        col = ALD_ENEMY_COL_HURT;
+        if (enemy->state_time & 2) {
+            tint_r = 200;
+            tint_g = 90;
+            tint_b = 80;
+        }
+    } else if (enemy->state == ALD_ACTOR_WINDUP) {
+        row = ALD_ENEMY_ROW_ATTACK;
+        col = (enemy->state_time > ENEMY_OVERHEAD_FRAMES) ?
+            ALD_ENEMY_COL_WINDUP_A : ALD_ENEMY_COL_WINDUP_B;
     } else if (enemy->state == ALD_ACTOR_RECOVER) {
-        /* Chop down, then slowly bring it back up. */
-        int32_t elapsed = ALD_ENEMY_RECOVER - enemy->state_time;
-        strike_pitch = elapsed < 6 ?
-            1440 - elapsed * 290 : -300 + (elapsed - 6) * 12;
+        row = ALD_ENEMY_ROW_ATTACK;
+        elapsed = ALD_ENEMY_RECOVER - enemy->state_time;
+        col = (elapsed < ENEMY_SLAM_FRAMES) ?
+            ALD_ENEMY_COL_SLAM : ALD_ENEMY_COL_RECOVER;
+    } else if (approaching && col == ALD_ENEMY_COL_IDLE_RIGHT) {
+        /* Right-facing march alternates with the idle frame. */
+        col = ((game->frame >> 3) & 1) ? ALD_ENEMY_COL_MARCH_RIGHT :
+            ALD_ENEMY_COL_IDLE_RIGHT;
     }
 
-    pose_init(&pose, &enemy->position, enemy->facing, 0);
-    pose_measure_depth(&pose, view);
-    limb_make(&left_leg, -15, HIP_Y, 0, 0, walk);
-    limb_make(&right_leg, 15, HIP_Y, 0, 0, -walk);
-    limb_make(&left_arm, -40, SHOULDER_Y, 0, 0, -walk);
-    limb_make(&right_arm, 40, SHOULDER_Y, 0, 0, walk + strike_pitch);
-
-    /* Tattered cloak, then the hollow armour: heavy shoulders, narrow waist,
-     * a bucket helm and a broad practice blade. */
-    actor_part(view, &pose, NULL, 0, 0, -76, -20, 26, 3, 26, 3, 40,
-        ST(MAT_CLOTH, 62, 56, 60));
-    actor_part(view, &pose, NULL, 0, 0, -78, 0, 32, 20, 22, 16, 34,
-        make_style(MAT_IRON, r, g, b, 0, BIAS_NONE));
-    actor_part(view, &pose, NULL, 0, 0, -130, 0, 16, 16, 19, 19, 19,
-        ST(MAT_IRON, 110, 100, 90));
-    actor_part(view, &pose, NULL, 0, 0, -127, 19, 10, 2, 10, 2, 3,
-        detail_style(ST(MAT_NONE, 16, 16, 20)));
-    actor_part(view, &pose, &left_leg, 0, -15, -30, 0, 12, 13, 9, 10, 30,
-        ST(MAT_IRON, 84, 80, 86));
-    actor_part(view, &pose, &right_leg, 0, 15, -30, 0, 12, 13, 9, 10, 30,
-        ST(MAT_IRON, 84, 80, 86));
-    actor_part(view, &pose, &left_arm, 0, -40, -80, 0, 11, 11, 9, 9, 30,
-        make_style(MAT_IRON, r, g, b, 0, BIAS_NONE));
-    actor_part(view, &pose, &right_arm, 0, 40, -80, 0, 11, 11, 9, 9, 30,
-        make_style(MAT_IRON, r, g, b, 0, BIAS_NONE));
-    actor_part(view, &pose, &right_arm, ALD_ANGLE_QUARTER, 46, -76, 42,
-        6, 4, 3, 3, 38, ST(MAT_IRON, 150, 130, 110));
+    sprite_cell_set(
+        &cell, enemy_tpage, enemy_clut,
+        ALD_ENEMY_CELL_U(col), ALD_ENEMY_CELL_V(row), ALD_ENEMY_CELL_W, ALD_ENEMY_CELL_H
+    );
+    draw_billboard(view, &enemy->position, ENEMY_HALF_W, ENEMY_HEIGHT, &cell,
+        flip_u, tint_r, tint_g, tint_b, BIAS_NONE);
 
     if (enemy->state == ALD_ACTOR_WINDUP) {
+        /* The telegraph: a pulsing amber glow over the raised greatsword. */
         int32_t flash = (game->frame & 8) ? 255 : 130;
         draw_box(
             view, ALD_TO_UNITS(enemy->position.x),
@@ -2446,28 +2336,29 @@ static void draw_enemy(const RenderView *view, const AldGame *game) {
     }
 }
 
-/* A crossed flash of light at the point of impact, shown during hit-stop. */
+/* A spark billboard at the point of impact, shown during hit-stop.  It is
+ * pulled toward the attacker so it sits on the struck surface. */
 static void draw_hit_spark(const RenderView *view, const AldGame *game) {
     const AldEnemy *enemy = &game->enemy;
-    AldVec3 position = enemy->position;
-    MeshStyle style = make_style(MAT_NONE, 255, 240, 170, 1, BIAS_EFFECT);
+    AldVec3 base = enemy->position;
     int32_t dx = game->player.position.x - enemy->position.x;
     int32_t dz = game->player.position.z - enemy->position.z;
-    static const int32_t angles[3] = { 512, -512, 0 };
-    int32_t k;
+    SpriteCell cell;
 
-    /* Pull the flash toward the attacker so it sits on the struck surface. */
     ald_normalize_xz(&dx, &dz, ALD_FX(24));
-    position.x += dx;
-    position.y -= ALD_FX(92);
-    position.z += dz;
-    style.single_slot = 1;
-    for (k = 0; k < 3; ++k) {
-        Mat3 rotation;
-        mat_from_euler(&rotation, 0, 0, angles[k]);
-        draw_prism_at(view, &position, &rotation, 26, 2, 26, 2, 2, &style);
-    }
+    base.x += dx;
+    base.z += dz;
+    base.y -= ALD_FX(92);       /* spark centre, chest height */
+    base.y += ALD_FX(20);       /* billboard bottom: 40 units tall, centred */
+
+    sprite_cell_set(
+        &cell, fx_tpage, fx_clut,
+        ALD_FX_CELL_U(ALD_FX_COL_HIT_SPARK), ALD_FX_CELL_V(ALD_FX_ROW_ACTION),
+        ALD_FX_CELL_W, ALD_FX_CELL_H
+    );
+    draw_billboard(view, &base, 20, 40, &cell, 0, 255, 240, 170, BIAS_EFFECT);
 }
+
 
 /* ------------------------------------------------------------------------ */
 /* HUD                                                                      */
@@ -2600,6 +2491,27 @@ static void render_profiler_hud(RenderContext *context) {
     draw_text(context, x + 2, 13, HUD_TEXT_SLOT, prim_line);
 }
 
+/* One gothic frame piece from the ui atlas, drawn over the HUD bars.  The
+ * atlas cell is stretched to the requested rectangle (nearest sampling). */
+static void draw_ui_piece(int32_t x, int32_t y, int32_t w, int32_t h, int32_t u, int32_t v) {
+    POLY_FT4 *poly = (POLY_FT4 *)allocate_primitive(
+        &renderer, HUD_TEXT_SLOT, sizeof(POLY_FT4)
+    );
+    if (poly == NULL) {
+        return;
+    }
+    setPolyFT4(poly);
+    setRGB0(poly, 128, 128, 128);
+    setXY4(poly, x, y, x + w - 1, y, x, y + h - 1, x + w - 1, y + h - 1);
+    setUV4(
+        poly,
+        u, v, u + ALD_UI_CELL_W - 1, v,
+        u, v + ALD_UI_CELL_H - 1, u + ALD_UI_CELL_W - 1, v + ALD_UI_CELL_H - 1
+    );
+    poly->tpage = ui_tpage;
+    poly->clut = ui_clut;
+}
+
 static void render_hud(const RenderView *view, const AldGame *game) {
     RenderContext *context = &renderer;
     const AldPlayer *player = &game->player;
@@ -2611,6 +2523,10 @@ static void render_hud(const RenderView *view, const AldGame *game) {
         player->health, player->max_health, 190, 28, 28);
     draw_bar(context, 8, 15, 112, 3,
         player->stamina, player->max_stamina, 80, 180, 70);
+    draw_ui_piece(0, 4, 16, 16, ALD_UI_CELL_U(ALD_UI_COL_LEFT_CAP),
+        ALD_UI_CELL_V(0));
+    draw_ui_piece(120, 4, 16, 16, ALD_UI_CELL_U(ALD_UI_COL_RIGHT_CAP),
+        ALD_UI_CELL_V(0));
 
     /* Foe health, bottom-centre, only while locked on or in combat. */
     in_combat = game->lock_on ||
@@ -2622,8 +2538,12 @@ static void render_hud(const RenderView *view, const AldGame *game) {
         player->state != ALD_ACTOR_DEAD) {
         draw_text(context, text_center_x(monster_label), 200, HUD_TEXT_SLOT,
             monster_label);
+        draw_ui_piece(72, 206, 176, 16, ALD_UI_CELL_U(ALD_UI_CELL_BOSS_COL),
+            ALD_UI_CELL_V(ALD_UI_CELL_BOSS_ROW));
         draw_bar(context, 80, 210, 160, 4,
             enemy->health, enemy->max_health, 170, 40, 40);
+        draw_ui_piece(72, 222, 176, 8, ALD_UI_CELL_U(ALD_UI_CELL_DIVIDER_COL),
+            ALD_UI_CELL_V(ALD_UI_CELL_DIVIDER_ROW));
     }
 
     /* Area banner: fully visible for two seconds, then dithered out over the

@@ -18,11 +18,12 @@
 #define ALD_ENEMY_RESPAWN 240
 #define ALD_HITSTOP_FRAMES 3
 
-/* One stride frame per 1.0 world unit of XZ travel (1.19.12).  A full
- * 4-frame cycle therefore covers 4 world units, closely matching one leg
- * cycle at PLAYER_SPEED (3.5 units/frame).  A power of two lets the compiler
- * turn walk_distance / ALD_STRIDE_STEP into a shift, with no MIPS divide. */
-#define ALD_STRIDE_STEP 4096
+/* One walk pose per 8 world units of XZ travel (32768 in 1.19.12).  At
+ * PLAYER_SPEED (2.25 units/frame) that is a pose change every ~3.6 frames and
+ * a full 4-pose ping-pong cycle every ~14 frames: a measured, grounded gait.
+ * A power of two lets the compiler turn walk_distance / ALD_STRIDE_STEP into
+ * a shift, with no MIPS divide. */
+#define ALD_STRIDE_STEP 32768
 
 typedef enum {
     ALD_ACTOR_IDLE = 0,
