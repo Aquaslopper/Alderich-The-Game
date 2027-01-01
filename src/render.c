@@ -7,8 +7,8 @@
 #include "render.h"
 #include "lore.h"
 
-#define OT_LENGTH 512
-#define PACKET_WORDS 8192
+#define OT_LENGTH 2048
+#define PACKET_WORDS 32768
 #define PACKET_BYTES (PACKET_WORDS * 4)
 #define NEAR_CLIP 40
 #define FOG_NEAR 650
@@ -16,6 +16,35 @@
 #define ATTACK_FRAMES 24
 #define ROLL_FRAMES 24
 #define WINDUP_FRAMES 36
+#define MAX_VERTS 16
+#define MAX_CLIP 8
+
+/* Depth biases (in GTE depth units).  Larger values are drawn earlier, so a
+ * positive bias puts a primitive underneath the things that share its depth. */
+#define BIAS_NONE 0
+#define BIAS_SHADOW 16
+#define BIAS_FLOOR 160
+
+#define TEX_SIZE 64
+#define TEX_VRAM_Y 256
+#define TILE_COUNT 10
+#define TILE_SIZE 108
+#define TILE_HALF 54
+#define ARENA_EDGE 540
+
+#define BANNER_SOLID_FRAMES 120
+#define BANNER_FADE_END 180
+
+/* Materials.  MAT_NONE draws flat-shaded polygons with absolute RGB; every
+ * other material draws POLY_FT3/POLY_FT4-style textured polygons where the
+ * RGB values are modulation tints (128 = unchanged texel). */
+enum {
+    MAT_NONE = -1,
+    MAT_COBBLE = 0,
+    MAT_ASHLAR,
+    MAT_IRON,
+    MAT_CLOTH
+};
 
 typedef struct {
     DISPENV disp;
@@ -39,16 +68,60 @@ typedef struct {
     uint8_t shade;
 } AldFace;
 
+typedef struct {
+    int32_t texture;
+    int32_t uv_offset;
+    int32_t uv_span;
+} AldMaterial;
+
+typedef struct {
+    VECTOR p;
+    int32_t u;
+    int32_t v;
+} ClipVertex;
+
+/* World-to-camera transform: rows are the camera axes, eye is the origin. */
+typedef struct {
+    int32_t axis[3][3];
+    VECTOR eye;
+} RenderView;
+
 static RenderContext renderer;
 
-static const AldFace box_faces[6] = {
-    { 0, 3, 2, 1, 4, 150 },
-    { 4, 5, 6, 7, 4, 190 },
-    { 0, 4, 7, 3, 4, 135 },
-    { 1, 2, 6, 5, 4, 175 },
-    { 0, 1, 5, 4, 4, 235 },
-    { 3, 7, 6, 2, 4, 85 }
+/* Three 64x64 16-bit textures live in VRAM below the framebuffers.  The
+ * hammered-iron and worn-cloth material shares one page: iron uses the left
+ * half of the texture and cloth the right half. */
+static const int32_t texture_vram_x[3] = { 320, 384, 448 };
+static uint16_t texture_tpage[3];
+static uint32_t texture_words[(TEX_SIZE * TEX_SIZE) / 2];
+
+static const AldMaterial materials[4] = {
+    { 0, 0, 63 },   /* MAT_COBBLE: weathered flagstone */
+    { 1, 0, 63 },   /* MAT_ASHLAR: dark ashlar brick */
+    { 2, 0, 31 },   /* MAT_IRON: hammered iron */
+    { 2, 32, 31 }   /* MAT_CLOTH: worn cloth */
 };
+
+static const int32_t corner_u[4] = { 0, 63, 63, 0 };
+static const int32_t corner_v[4] = { 0, 0, 63, 63 };
+
+/* Box faces list vertices so that the front side is the one facing the
+ * viewer (GTE nclip > 0).  Winding is checked against the box vertex layout
+ * in draw_box: 0-3 at z = -h, 4-7 at z = +h, bottom (y = +h) is 3,2,6,7. */
+static const AldFace box_faces[6] = {
+    { 0, 1, 2, 3, 4, 150 },     /* -Z */
+    { 4, 7, 6, 5, 4, 190 },     /* +Z */
+    { 0, 3, 7, 4, 4, 135 },     /* -X */
+    { 1, 5, 6, 2, 4, 175 },     /* +X */
+    { 0, 4, 5, 1, 4, 235 },     /* -Y: top */
+    { 3, 2, 6, 7, 4, 85 }       /* +Y: underside */
+};
+
+static const AldFace quad_face = { 0, 1, 2, 3, 4, 255 };
+
+/* ------------------------------------------------------------------------ */
+/* Packet allocation                                                        */
+/* ------------------------------------------------------------------------ */
 
 static int32_t packet_space(const RenderContext *context, size_t size) {
     const RenderBuffer *buffer = &context->buffers[context->active];
@@ -69,19 +142,29 @@ static void *allocate_packet(RenderContext *context, size_t size) {
     return result;
 }
 
-static void *allocate_primitive(RenderContext *context, int32_t z, size_t size) {
+static void *allocate_primitive(RenderContext *context, int32_t ot_index, size_t size) {
     void *primitive;
-    if (z < 1) {
-        z = 1;
+    if (ot_index < 1) {
+        ot_index = 1;
     }
-    if (z >= OT_LENGTH - 1) {
-        z = OT_LENGTH - 2;
+    if (ot_index >= OT_LENGTH - 1) {
+        ot_index = OT_LENGTH - 2;
     }
     primitive = allocate_packet(context, size);
     if (primitive != NULL) {
-        addPrim(context->buffers[context->active].ot + z, primitive);
+        addPrim(context->buffers[context->active].ot + ot_index, primitive);
     }
     return primitive;
+}
+
+static int32_t depth_to_ot(int32_t depth) {
+    int32_t index = depth >> 2;
+    if (index < 1) {
+        index = 1;
+    } else if (index > OT_LENGTH - 2) {
+        index = OT_LENGTH - 2;
+    }
+    return index;
 }
 
 static void draw_tile(
@@ -128,6 +211,10 @@ static void draw_text(
     );
 }
 
+static int32_t text_center_x(const char *text) {
+    return ALD_SCREEN_W / 2 - ((int32_t)strlen(text) * 8) / 2;
+}
+
 static void draw_bar(
     RenderContext *context, int32_t x, int32_t y, int32_t width, int32_t height,
     int32_t value, int32_t maximum, int32_t r, int32_t g, int32_t b
@@ -144,62 +231,207 @@ static void draw_bar(
     }
 }
 
-static void cross_product(
-    const SVECTOR *a, const SVECTOR *b, VECTOR *out
-) {
+/* ------------------------------------------------------------------------ */
+/* Procedural VRAM textures                                                 */
+/* ------------------------------------------------------------------------ */
+
+static uint32_t tex_hash(uint32_t x, uint32_t y, uint32_t seed) {
+    uint32_t h = x * 374761393u + y * 668265263u + seed * 2246822519u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return h ^ (h >> 16);
+}
+
+static int32_t tex_clamp5(int32_t value) {
+    if (value < 1) {
+        return 1;
+    }
+    if (value > 31) {
+        return 31;
+    }
+    return value;
+}
+
+/* 15-bit BGR packing.  Channels are kept at 1 or more so no texel is the
+ * fully transparent black value 0x0000. */
+static uint32_t texel_pack(int32_t r, int32_t g, int32_t b) {
+    return (uint32_t)(tex_clamp5(r) | (tex_clamp5(g) << 5) | (tex_clamp5(b) << 10));
+}
+
+static uint32_t texture_texel(int32_t kind, int32_t x, int32_t y) {
+    uint32_t ux = (uint32_t)x;
+    uint32_t uy = (uint32_t)y;
+
+    if (kind == 0) {
+        /* Weathered flagstone: staggered rows of irregular slabs. */
+        int32_t row = y >> 4;
+        int32_t offset = (row & 1) ? 16 : 0;
+        int32_t xx = x + offset;
+        int32_t cell = xx >> 5;
+        int32_t lx = xx & 31;
+        int32_t ly = y & 15;
+        int32_t tone = 13 + (int32_t)(tex_hash((uint32_t)cell, (uint32_t)row, 7) % 9);
+        int32_t noise = (int32_t)(tex_hash(ux, uy, 3) & 3) - 1;
+        int32_t value = tone + noise;
+        if ((tex_hash(ux >> 2, uy >> 2, 5) & 15) == 0) {
+            value -= 3;
+        }
+        if (lx < 2 || ly < 2) {
+            value = 6 + (noise > 0 ? 1 : 0);
+        }
+        return texel_pack(value, value, value + 1);
+    }
+
+    if (kind == 1) {
+        /* Dark ashlar: coursed blocks with dark mortar and a lit ledge. */
+        int32_t row = y >> 4;
+        int32_t offset = (row & 1) ? 16 : 0;
+        int32_t xx = x + offset;
+        int32_t cell = xx >> 5;
+        int32_t lx = xx & 31;
+        int32_t ly = y & 15;
+        int32_t tone = 15 + (int32_t)(tex_hash((uint32_t)cell, (uint32_t)row, 9) % 6);
+        int32_t noise = (int32_t)(tex_hash(ux, uy, 11) & 3) - 1;
+        int32_t value = tone + noise;
+        if (lx == 0 || ly == 0) {
+            value = 5;
+        } else if (ly == 15) {
+            value += 2;
+        }
+        return texel_pack(value + 1, value, value - 1);
+    }
+
+    if (x < 32) {
+        /* Hammered iron: dimpled steel with occasional rust speckles. */
+        int32_t dimple = (int32_t)(tex_hash(ux >> 1, uy >> 1, 21) & 7);
+        int32_t value = 13 + dimple;
+        if (dimple == 7) {
+            value += 3;
+        }
+        if ((tex_hash(ux, uy, 23) % 37) == 0) {
+            return texel_pack(value + 4, value - 2, value - 5);
+        }
+        return texel_pack(value - 1, value, value + 2);
+    }
+
+    {
+        /* Worn cloth: a fine weave that has faded to a dull grey-brown. */
+        int32_t weave = ((x ^ y) & 1) * 2;
+        int32_t wear = (int32_t)(tex_hash(ux, uy, 25) & 3);
+        int32_t value = 9 + weave + wear;
+        return texel_pack(value + 2, value, value - 1);
+    }
+}
+
+static void build_texture(int32_t kind) {
+    int32_t x;
+    int32_t y;
+    for (y = 0; y < TEX_SIZE; ++y) {
+        for (x = 0; x < TEX_SIZE; ++x) {
+            uint32_t pixel = texture_texel(kind, x, y);
+            uint32_t index = (uint32_t)(y * TEX_SIZE + x);
+            if (index & 1) {
+                texture_words[index >> 1] |= pixel << 16;
+            } else {
+                texture_words[index >> 1] = pixel;
+            }
+        }
+    }
+}
+
+static void upload_textures(void) {
+    int32_t i;
+    for (i = 0; i < 3; ++i) {
+        RECT rect;
+        build_texture(i);
+        texture_tpage[i] = getTPage(2, 0, texture_vram_x[i], TEX_VRAM_Y);
+        setRECT(&rect, texture_vram_x[i], TEX_VRAM_Y, TEX_SIZE, TEX_SIZE);
+        LoadImage(&rect, texture_words);
+        DrawSync(0);
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Camera and transforms                                                    */
+/* ------------------------------------------------------------------------ */
+
+static void cross_vector(const VECTOR *a, const VECTOR *b, VECTOR *out) {
     out->vx = ((a->vy * b->vz) - (a->vz * b->vy)) >> 12;
     out->vy = ((a->vz * b->vx) - (a->vx * b->vz)) >> 12;
     out->vz = ((a->vx * b->vy) - (a->vy * b->vx)) >> 12;
 }
 
-/* Fixed-point look-at matrix, equivalent to the SDK example's helper. */
-static void make_view(
-    MATRIX *matrix, const AldVec3 *eye, const AldVec3 *at
-) {
-    VECTOR taxis;
-    VECTOR position;
-    VECTOR transformed;
-    SVECTOR zaxis;
-    SVECTOR xaxis;
-    SVECTOR yaxis;
-    SVECTOR up;
+/* Right-handed look-at in PS1 screen convention: camera +X is world +X
+ * (right), camera +Y is world +Y (down, so world -Y is up), camera +Z is the
+ * forward direction.  Rows are the camera axes, so the rotation is proper
+ * (no mirroring).  Down is never parallel to forward because the camera sits
+ * at a fixed horizontal distance from the player. */
+static void make_view(RenderView *view, const AldVec3 *eye, const AldVec3 *at) {
+    VECTOR forward;
+    VECTOR down;
+    VECTOR z_vec;
+    VECTOR x_vec;
+    VECTOR side;
+    VECTOR up;
+    SVECTOR z_axis;
+    SVECTOR x_axis;
+    SVECTOR y_axis;
 
-    taxis.vx = at->x - eye->x;
-    taxis.vy = at->y - eye->y;
-    taxis.vz = at->z - eye->z;
-    if (taxis.vx == 0 && taxis.vy == 0 && taxis.vz == 0) {
-        zaxis.vx = 0;
-        zaxis.vy = 0;
-        zaxis.vz = ONE;
-        zaxis.pad = 0;
-    } else {
-        VectorNormalS(&taxis, &zaxis);
+    forward.vx = at->x - eye->x;
+    forward.vy = at->y - eye->y;
+    forward.vz = at->z - eye->z;
+    if (forward.vx == 0 && forward.vy == 0 && forward.vz == 0) {
+        forward.vz = ONE;
     }
+    VectorNormalS(&forward, &z_axis);
+    z_vec.vx = z_axis.vx;
+    z_vec.vy = z_axis.vy;
+    z_vec.vz = z_axis.vz;
 
-    up.vx = 0;
-    up.vy = -ONE;
-    up.vz = 0;
-    up.pad = 0;
-    cross_product(&zaxis, &up, &taxis);
-    VectorNormalS(&taxis, &xaxis);
-    cross_product(&zaxis, &xaxis, &taxis);
-    VectorNormalS(&taxis, &yaxis);
+    down.vx = 0;
+    down.vy = ONE;
+    down.vz = 0;
+    cross_vector(&down, &z_vec, &side);
+    VectorNormalS(&side, &x_axis);
+    x_vec.vx = x_axis.vx;
+    x_vec.vy = x_axis.vy;
+    x_vec.vz = x_axis.vz;
 
-    matrix->m[0][0] = xaxis.vx;
-    matrix->m[1][0] = yaxis.vx;
-    matrix->m[2][0] = zaxis.vx;
-    matrix->m[0][1] = xaxis.vy;
-    matrix->m[1][1] = yaxis.vy;
-    matrix->m[2][1] = zaxis.vy;
-    matrix->m[0][2] = xaxis.vz;
-    matrix->m[1][2] = yaxis.vz;
-    matrix->m[2][2] = zaxis.vz;
+    cross_vector(&z_vec, &x_vec, &up);
+    VectorNormalS(&up, &y_axis);
 
-    position.vx = -eye->x;
-    position.vy = -eye->y;
-    position.vz = -eye->z;
-    ApplyMatrixLV(matrix, &position, &transformed);
-    TransMatrix(matrix, &transformed);
+    view->axis[0][0] = x_axis.vx;
+    view->axis[0][1] = x_axis.vy;
+    view->axis[0][2] = x_axis.vz;
+    view->axis[1][0] = y_axis.vx;
+    view->axis[1][1] = y_axis.vy;
+    view->axis[1][2] = y_axis.vz;
+    view->axis[2][0] = z_axis.vx;
+    view->axis[2][1] = z_axis.vy;
+    view->axis[2][2] = z_axis.vz;
+    view->eye.vx = eye->x;
+    view->eye.vy = eye->y;
+    view->eye.vz = eye->z;
+}
+
+static void object_to_world(
+    const MATRIX *rotation, const VECTOR *position,
+    const SVECTOR *point, VECTOR *out
+) {
+    out->vx = ((rotation->m[0][0] * point->vx + rotation->m[0][1] * point->vy +
+                rotation->m[0][2] * point->vz) >> 12) + position->vx;
+    out->vy = ((rotation->m[1][0] * point->vx + rotation->m[1][1] * point->vy +
+                rotation->m[1][2] * point->vz) >> 12) + position->vy;
+    out->vz = ((rotation->m[2][0] * point->vx + rotation->m[2][1] * point->vy +
+                rotation->m[2][2] * point->vz) >> 12) + position->vz;
+}
+
+static void world_to_view(const RenderView *view, const VECTOR *world, VECTOR *camera) {
+    int32_t dx = world->vx - view->eye.vx;
+    int32_t dy = world->vy - view->eye.vy;
+    int32_t dz = world->vz - view->eye.vz;
+    camera->vx = (view->axis[0][0] * dx + view->axis[0][1] * dy + view->axis[0][2] * dz) >> 12;
+    camera->vy = (view->axis[1][0] * dx + view->axis[1][1] * dy + view->axis[1][2] * dz) >> 12;
+    camera->vz = (view->axis[2][0] * dx + view->axis[2][1] * dy + view->axis[2][2] * dz) >> 12;
 }
 
 static int32_t outside_screen(const DVECTOR *points, int32_t count) {
@@ -247,190 +479,203 @@ static void fog_shade(
     *out_b = (uint8_t)ald_clamp(b, 0, 255);
 }
 
-static int32_t interpolate_coordinate(
-    int32_t start, int32_t end, int32_t amount
-) {
+static int32_t interpolate_coordinate(int32_t start, int32_t end, int32_t amount) {
     int64_t delta = (int64_t)end - start;
     return start + (int32_t)((delta * amount) / ONE);
 }
 
-/* Sutherland-Hodgman clipping against the camera's near Z plane.  The
- * interpolation fraction is 1.19.12 fixed point; integer math is sufficient. */
+/* Sutherland-Hodgman clip against the near plane.  UVs are carried along so
+ * textured polygons stay correct after clipping. */
 static int32_t clip_near_polygon(
-    const VECTOR *input, int32_t count, VECTOR *output
+    const ClipVertex *input, int32_t count, ClipVertex *output
 ) {
     int32_t output_count = 0;
     int32_t i;
 
     for (i = 0; i < count; ++i) {
-        const VECTOR *current = &input[i];
-        const VECTOR *next = &input[(i + 1) % count];
-        int32_t current_inside = current->vz >= NEAR_CLIP;
-        int32_t next_inside = next->vz >= NEAR_CLIP;
+        const ClipVertex *current = &input[i];
+        const ClipVertex *next = &input[(i + 1) % count];
+        int32_t current_inside = current->p.vz >= NEAR_CLIP;
+        int32_t next_inside = next->p.vz >= NEAR_CLIP;
 
         if (current_inside) {
             output[output_count++] = *current;
         }
         if (current_inside != next_inside) {
-            int64_t numerator = (int64_t)(NEAR_CLIP - current->vz) * ONE;
-            int64_t denominator = (int64_t)next->vz - current->vz;
-            int64_t absolute_numerator = numerator < 0 ? -numerator : numerator;
-            int64_t absolute_denominator = denominator < 0 ? -denominator : denominator;
-            int32_t amount = (int32_t)(
-                (absolute_numerator + absolute_denominator / 2) /
-                absolute_denominator
-            );
-            VECTOR *intersection = &output[output_count++];
+            int64_t numerator = (int64_t)(NEAR_CLIP - current->p.vz) * ONE;
+            int64_t denominator = (int64_t)next->p.vz - current->p.vz;
+            int32_t amount = (int32_t)(numerator / denominator);
+            ClipVertex *intersection = &output[output_count++];
 
-            intersection->vx = interpolate_coordinate(
-                current->vx, next->vx, amount
-            );
-            intersection->vy = interpolate_coordinate(
-                current->vy, next->vy, amount
-            );
-            intersection->vz = NEAR_CLIP;
+            intersection->p.vx = interpolate_coordinate(current->p.vx, next->p.vx, amount);
+            intersection->p.vy = interpolate_coordinate(current->p.vy, next->p.vy, amount);
+            intersection->p.vz = NEAR_CLIP;
+            intersection->u = interpolate_coordinate(current->u, next->u, amount);
+            intersection->v = interpolate_coordinate(current->v, next->v, amount);
         }
     }
     return output_count;
 }
 
-static void transform_face_vertices(
-    MATRIX *combined, const SVECTOR *vertices, const AldFace *face,
-    VECTOR *camera
-) {
-    int32_t indices[4];
-    int32_t count = face->sides == 4 ? 4 : 3;
-    int32_t i;
+/* ------------------------------------------------------------------------ */
+/* Mesh drawing                                                             */
+/* ------------------------------------------------------------------------ */
 
-    indices[0] = face->v0;
-    indices[1] = face->v1;
-    indices[2] = face->v2;
-    indices[3] = face->v3;
-    for (i = 0; i < count; ++i) {
-        VECTOR source;
-        source.vx = vertices[indices[i]].vx;
-        source.vy = vertices[indices[i]].vy;
-        source.vz = vertices[indices[i]].vz;
-        ApplyMatrixLV(combined, &source, &camera[i]);
-    }
-}
-
+/* Transforms a mesh, clips each face against the near plane, and emits
+ * culled, depth-sorted triangles.  Every triangle goes through the GTE:
+ * RTPT projects it, NCLIP rejects back faces, and only front faces are
+ * inserted into the ordering table. */
 static void draw_mesh(
-    MATRIX *view, SVECTOR *vertices, const AldFace *faces, int32_t face_count,
-    SVECTOR *rotation, VECTOR *position,
-    int32_t base_r, int32_t base_g, int32_t base_b, int32_t emissive
+    const RenderView *view, const SVECTOR *vertices, int32_t vertex_count,
+    const AldFace *faces, int32_t face_count,
+    SVECTOR *rotation, const VECTOR *position,
+    int32_t material, int32_t tint_r, int32_t tint_g, int32_t tint_b,
+    int32_t emissive, int32_t bias
 ) {
     RenderContext *context = &renderer;
     MATRIX world;
-    MATRIX combined;
+    MATRIX identity;
+    VECTOR camera[MAX_VERTS];
+    AldMaterial mat = materials[0];
     int32_t i;
+    int32_t f;
+
+    if (material >= 0) {
+        mat = materials[material];
+    }
 
     RotMatrix(rotation, &world);
-    TransMatrix(&world, position);
-    CompMatrixLV(view, &world, &combined);
+    for (i = 0; i < vertex_count; ++i) {
+        VECTOR world_point;
+        object_to_world(&world, position, &vertices[i], &world_point);
+        world_to_view(view, &world_point, &camera[i]);
+    }
 
-    for (i = 0; i < face_count; ++i) {
-        const AldFace *face = &faces[i];
-        VECTOR camera[4];
-        VECTOR clipped[6];
-        SVECTOR projection[6];
-        MATRIX identity;
-        int32_t count = face->sides == 4 ? 4 : 3;
+    /* Projection only: the camera-space vertices are already final. */
+    memset(&identity, 0, sizeof(identity));
+    identity.m[0][0] = ONE;
+    identity.m[1][1] = ONE;
+    identity.m[2][2] = ONE;
+    gte_SetRotMatrix(&identity);
+    gte_SetTransMatrix(&identity);
+
+    for (f = 0; f < face_count; ++f) {
+        const AldFace *face = &faces[f];
+        int32_t indices[4];
+        int32_t count = face->sides == 3 ? 3 : 4;
+        ClipVertex input[4];
+        ClipVertex clipped[MAX_CLIP];
+        SVECTOR projection[MAX_CLIP];
         int32_t clipped_count;
         int32_t j;
 
-        transform_face_vertices(&combined, vertices, face, camera);
-        clipped_count = clip_near_polygon(camera, count, clipped);
+        indices[0] = face->v0;
+        indices[1] = face->v1;
+        indices[2] = face->v2;
+        indices[3] = face->v3;
+        for (j = 0; j < count; ++j) {
+            input[j].p = camera[indices[j]];
+            input[j].u = mat.uv_offset + (corner_u[j] * mat.uv_span) / 63;
+            input[j].v = corner_v[j];
+        }
+
+        clipped_count = clip_near_polygon(input, count, clipped);
         if (clipped_count < 3) {
             continue;
         }
-
-        /* GTE vertex registers are 16-bit.  The arena is deliberately small;
-         * clamping only affects extreme off-screen clipping intersections. */
         for (j = 0; j < clipped_count; ++j) {
-            projection[j].vx = (int16_t)ald_clamp(clipped[j].vx, -32768, 32767);
-            projection[j].vy = (int16_t)ald_clamp(clipped[j].vy, -32768, 32767);
-            projection[j].vz = (int16_t)ald_clamp(clipped[j].vz, -32768, 32767);
+            projection[j].vx = (int16_t)ald_clamp(clipped[j].p.vx, -32767, 32767);
+            projection[j].vy = (int16_t)ald_clamp(clipped[j].p.vy, -32767, 32767);
+            projection[j].vz = (int16_t)ald_clamp(clipped[j].p.vz, -32767, 32767);
             projection[j].pad = 0;
         }
 
-        /* The vertices above are already in camera space.  Use an identity
-         * transform for perspective projection instead of transforming twice. */
-        memset(&identity, 0, sizeof(identity));
-        identity.m[0][0] = ONE;
-        identity.m[1][1] = ONE;
-        identity.m[2][2] = ONE;
-        gte_SetRotMatrix(&identity);
-        gte_SetTransMatrix(&identity);
-
-        /* A clipped quad can have five vertices.  A triangle fan handles both
-         * the original triangles and every clipped polygon shape. */
-        for (j = 1; j < clipped_count - 1; ++j) {
+        /* Fan triangulation: convex polygons keep their winding. */
+        for (j = 1; j + 1 < clipped_count; ++j) {
             DVECTOR points[3];
             int32_t depths[3];
-            int32_t depth_average;
-            int32_t ot_average;
+            int32_t visible;
+            int32_t depth;
             int32_t ot_index;
             uint8_t r;
             uint8_t g;
             uint8_t b;
-            POLY_F3 *polygon;
 
-            gte_ldv3(
-                &projection[0], &projection[j], &projection[j + 1]
-            );
+            gte_ldv3(&projection[0], &projection[j], &projection[j + 1]);
             gte_rtpt();
+            gte_nclip();
+            gte_stopz(&visible);
+            if (visible <= 0) {
+                continue;
+            }
+
             gte_stsz3(&depths[0], &depths[1], &depths[2]);
             gte_stsxy3(&points[0], &points[1], &points[2]);
-            gte_avsz3();
-            gte_stotz(&ot_average);
-
-            depth_average = (depths[0] + depths[1] + depths[2]) / 3;
-            if (depths[0] < NEAR_CLIP || depths[1] < NEAR_CLIP ||
-                depths[2] < NEAR_CLIP || depth_average <= 0 ||
-                outside_screen(points, 3)) {
+            if (depths[0] <= 0 || depths[1] <= 0 || depths[2] <= 0) {
+                continue;
+            }
+            if (outside_screen(points, 3)) {
                 continue;
             }
 
-            /* SDK InitGeom scales OTZ for its ordering-table convention. */
-            ot_index = ot_average >> 2;
-            if (ot_index < 1) {
-                ot_index = 1;
-            } else if (ot_index >= OT_LENGTH - 1) {
-                ot_index = OT_LENGTH - 2;
-            }
+            depth = (depths[0] + depths[1] + depths[2]) / 3;
+            ot_index = depth_to_ot(depth + bias);
             fog_shade(
-                depth_average, face->shade, emissive,
-                base_r, base_g, base_b, &r, &g, &b
+                depth, face->shade, emissive,
+                tint_r, tint_g, tint_b, &r, &g, &b
             );
 
-            polygon = (POLY_F3 *)allocate_primitive(
-                context, ot_index, sizeof(POLY_F3)
-            );
-            if (polygon == NULL) {
-                continue;
+            if (material >= 0) {
+                POLY_FT3 *polygon = (POLY_FT3 *)allocate_primitive(
+                    context, ot_index, sizeof(POLY_FT3)
+                );
+                if (polygon == NULL) {
+                    return;
+                }
+                setPolyFT3(polygon);
+                setRGB0(polygon, r, g, b);
+                setXY3(
+                    polygon,
+                    points[0].vx, points[0].vy, points[1].vx, points[1].vy,
+                    points[2].vx, points[2].vy
+                );
+                setUV3(
+                    polygon,
+                    clipped[0].u, clipped[0].v,
+                    clipped[j].u, clipped[j].v,
+                    clipped[j + 1].u, clipped[j + 1].v
+                );
+                polygon->tpage = texture_tpage[mat.texture];
+                polygon->clut = 0;
+            } else {
+                POLY_F3 *polygon = (POLY_F3 *)allocate_primitive(
+                    context, ot_index, sizeof(POLY_F3)
+                );
+                if (polygon == NULL) {
+                    return;
+                }
+                setPolyF3(polygon);
+                setRGB0(polygon, r, g, b);
+                setXY3(
+                    polygon,
+                    points[0].vx, points[0].vy, points[1].vx, points[1].vy,
+                    points[2].vx, points[2].vy
+                );
             }
-            setPolyF3(polygon);
-            setRGB0(polygon, r, g, b);
-            setXY3(
-                polygon,
-                points[0].vx, points[0].vy, points[1].vx, points[1].vy,
-                points[2].vx, points[2].vy
-            );
         }
     }
 }
 
 static void draw_box(
-    MATRIX *view, int32_t x, int32_t y, int32_t z,
+    const RenderView *view, int32_t x, int32_t y, int32_t z,
     int32_t yaw, int32_t pitch, int32_t roll,
     int32_t hx, int32_t hy, int32_t hz,
-    int32_t r, int32_t g, int32_t b, int32_t emissive
+    int32_t material, int32_t r, int32_t g, int32_t b,
+    int32_t emissive, int32_t bias
 ) {
     SVECTOR vertices[8];
     SVECTOR rotation;
     VECTOR position;
-    AldFace faces[6];
     int32_t i;
 
     vertices[0].vx = -hx; vertices[0].vy = -hy; vertices[0].vz = -hz;
@@ -452,66 +697,164 @@ static void draw_box(
     position.vx = x;
     position.vy = y;
     position.vz = z;
-    for (i = 0; i < 6; ++i) {
-        faces[i] = box_faces[i];
-    }
     draw_mesh(
-        view, vertices, faces, 6, &rotation, &position, r, g, b, emissive
+        view, vertices, 8, box_faces, 6, &rotation, &position,
+        material, r, g, b, emissive, bias
     );
 }
 
-static void draw_world_quad(
-    MATRIX *view, int32_t x, int32_t z, int32_t half,
-    int32_t r, int32_t g, int32_t b
+/* A flat, floor-aligned quad centred on (x, y, z) in the XZ plane. */
+static void draw_floor_tile(
+    const RenderView *view, int32_t x, int32_t y, int32_t z, int32_t half,
+    int32_t shade_index, int32_t r, int32_t g, int32_t b
 ) {
     SVECTOR vertices[4];
     SVECTOR rotation = { 0, 0, 0, 0 };
-    VECTOR position = { 0, 0, 0 };
-    AldFace face = { 0, 1, 2, 3, 4, 255 };
+    VECTOR position;
+    AldFace face = quad_face;
+    int32_t i;
 
-    vertices[0].vx = x - half; vertices[0].vy = -1; vertices[0].vz = z - half;
-    vertices[1].vx = x + half; vertices[1].vy = -1; vertices[1].vz = z - half;
-    vertices[2].vx = x + half; vertices[2].vy = -1; vertices[2].vz = z + half;
-    vertices[3].vx = x - half; vertices[3].vy = -1; vertices[3].vz = z + half;
-    vertices[0].pad = vertices[1].pad = vertices[2].pad = vertices[3].pad = 0;
+    /* Order (-,-), (-,+), (+,+), (+,-) gives a face normal of +Y, the side
+     * the camera sees from above. */
+    vertices[0].vx = -half; vertices[0].vy = 0; vertices[0].vz = -half;
+    vertices[1].vx = -half; vertices[1].vy = 0; vertices[1].vz =  half;
+    vertices[2].vx =  half; vertices[2].vy = 0; vertices[2].vz =  half;
+    vertices[3].vx =  half; vertices[3].vy = 0; vertices[3].vz = -half;
+    for (i = 0; i < 4; ++i) {
+        vertices[i].pad = 0;
+    }
+    face.shade = (uint8_t)shade_index;
+    position.vx = x;
+    position.vy = y;
+    position.vz = z;
     draw_mesh(
-        view, vertices, &face, 1, &rotation, &position, r, g, b, 0
+        view, vertices, 4, &face, 1, &rotation, &position,
+        MAT_COBBLE, r, g, b, 0, BIAS_FLOOR
     );
 }
 
-static void draw_courtyard(MATRIX *view, const AldGame *game) {
-    int32_t x;
-    int32_t z;
+/* Dark circular blob shadow on the courtyard floor (y = -2 is just above the
+ * floor, which sits at y = -1 and below). */
+static void draw_shadow(const RenderView *view, const AldVec3 *center, int32_t radius) {
+    static const int32_t ring_x[8] = { 4096, 2896, 0, -2896, -4096, -2896, 0, 2896 };
+    static const int32_t ring_z[8] = { 0, -2896, -4096, -2896, 0, 2896, 4096, 2896 };
+    SVECTOR vertices[9];
+    AldFace faces[8];
+    SVECTOR rotation = { 0, 0, 0, 0 };
+    VECTOR position;
+    int32_t k;
+
+    vertices[0].vx = 0;
+    vertices[0].vy = -2;
+    vertices[0].vz = 0;
+    vertices[0].pad = 0;
+    for (k = 0; k < 8; ++k) {
+        vertices[k + 1].vx = (int16_t)((ring_x[k] * radius) >> 12);
+        vertices[k + 1].vy = -2;
+        vertices[k + 1].vz = (int16_t)((ring_z[k] * radius) >> 12);
+        vertices[k + 1].pad = 0;
+
+        faces[k].v0 = 0;
+        faces[k].v1 = (int16_t)(k + 1);
+        faces[k].v2 = (int16_t)(((k + 1) & 7) + 1);
+        faces[k].v3 = 0;
+        faces[k].sides = 3;
+        faces[k].shade = 255;
+    }
+    position.vx = center->x;
+    position.vy = 0;
+    position.vz = center->z;
+    draw_mesh(
+        view, vertices, 9, faces, 8, &rotation, &position,
+        MAT_NONE, 12, 12, 16, 0, BIAS_SHADOW
+    );
+}
+
+static void draw_wall_segment(
+    const RenderView *view, int32_t cx, int32_t cz, int32_t along_x
+) {
+    int32_t k;
+    draw_box(
+        view, cx, -60, cz, 0, 0, 0,
+        along_x ? TILE_HALF : 20, 60, along_x ? 20 : TILE_HALF,
+        MAT_ASHLAR, 118, 112, 116, 0, BIAS_NONE
+    );
+    /* Crenellations: two merlons per segment leave gaps between them. */
+    for (k = -1; k <= 1; k += 2) {
+        int32_t mx = cx + (along_x ? k * 27 : 0);
+        int32_t mz = cz + (along_x ? 0 : k * 27);
+        draw_box(
+            view, mx, -132, mz, 0, 0, 0,
+            along_x ? 14 : 20, 12, along_x ? 20 : 14,
+            MAT_ASHLAR, 124, 118, 122, 0, BIAS_NONE
+        );
+    }
+}
+
+static void draw_courtyard(const RenderView *view, const AldGame *game) {
+    int32_t i;
+    int32_t j;
     int32_t flicker = 190 + (int32_t)((game->frame >> 3) & 31);
 
-    /* Stone slab and individually shaded paving stones. */
-    draw_box(view, 0, 16, 0, 0, 0, 0, 540, 16, 540, 43, 46, 53, 0);
-    for (z = -420; z <= 420; z += 120) {
-        for (x = -420; x <= 420; x += 120) {
-            int32_t alternate = ((x / 120 + z / 120) & 1) != 0;
-            draw_world_quad(
-                view, x, z, 58,
-                alternate ? 70 : 55, alternate ? 72 : 57,
-                alternate ? 80 : 65
+    /* Tiled courtyard: 10 x 10 flagstones, 108 units each, on y = -1. */
+    for (i = 0; i < TILE_COUNT; ++i) {
+        for (j = 0; j < TILE_COUNT; ++j) {
+            int32_t x = -ARENA_EDGE + TILE_HALF + i * TILE_SIZE;
+            int32_t z = -ARENA_EDGE + TILE_HALF + j * TILE_SIZE;
+            int32_t tone = 118 + (((i * 5) + (j * 3)) & 7) * 2;
+            int32_t shade = 214 + (((i * 7) ^ (j * 11)) & 31);
+            draw_floor_tile(
+                view, x, -1, z, TILE_HALF, shade, tone, tone, tone + 4
             );
         }
     }
 
-    /* Low perimeter walls leave the camera above the greybox skyline. */
-    draw_box(view, 0, -60, -540, 0, 0, 0, 540, 60, 20,  70,  70,  80, 0);
-    draw_box(view, 0, -60,  540, 0, 0, 0, 540, 60, 20,  70,  70,  80, 0);
-    draw_box(view, -540, -60, 0, 0, 0, 0, 20, 60, 540,  70,  70,  80, 0);
-    draw_box(view,  540, -60, 0, 0, 0, 0, 20, 60, 540,  70,  70,  80, 0);
-
-    for (z = -540; z <= 540; z += 270) {
-        draw_box(view, -540, -90, z, 0, 0, 0, 24, 90, 24, 105, 105, 112, 0);
-        draw_box(view,  540, -90, z, 0, 0, 0, 24, 90, 24, 105, 105, 112, 0);
+    /* Perimeter battlements, built from 108-unit segments. */
+    for (i = 0; i < TILE_COUNT; ++i) {
+        int32_t c = -ARENA_EDGE + TILE_HALF + i * TILE_SIZE;
+        draw_wall_segment(view, c, -ARENA_EDGE, 1);
+        draw_wall_segment(view, c, ARENA_EDGE, 1);
+        draw_wall_segment(view, -ARENA_EDGE, c, 0);
+        draw_wall_segment(view, ARENA_EDGE, c, 0);
     }
 
-    /* The Far Lantern: a bright, gently flickering landmark. */
-    draw_box(view, 220, -80, 300, 0, 0, 0, 8, 80, 8, 65, 58, 48, 0);
-    draw_box(view, 220, -170, 300, 0, 0, 0, 23, 28, 23, 255, flicker, 65, 1);
-    draw_box(view, 220, -202, 300, 0, 0, 0, 29, 7, 29,  70,  60,  40, 0);
+    /* Corner pillars, plus broken pillars with fallen rubble. */
+    draw_box(view, -ARENA_EDGE, -75, -ARENA_EDGE, 0, 0, 0, 26, 75, 26, MAT_ASHLAR, 118, 112, 116, 0, BIAS_NONE);
+    draw_box(view,  ARENA_EDGE, -75, -ARENA_EDGE, 0, 0, 0, 26, 75, 26, MAT_ASHLAR, 118, 112, 116, 0, BIAS_NONE);
+    draw_box(view, -ARENA_EDGE, -75,  ARENA_EDGE, 0, 0, 0, 26, 75, 26, MAT_ASHLAR, 118, 112, 116, 0, BIAS_NONE);
+    draw_box(view,  ARENA_EDGE, -75,  ARENA_EDGE, 0, 0, 0, 26, 75, 26, MAT_ASHLAR, 118, 112, 116, 0, BIAS_NONE);
+
+    draw_box(view, -250, -45, -400, 0, 0, 0, 20, 45, 20, MAT_ASHLAR, 116, 110, 114, 0, BIAS_NONE);
+    draw_box(view, -215, -12, -390, 300, 0, 0, 18, 12, 14, MAT_ASHLAR, 110, 104, 108, 0, BIAS_NONE);
+    draw_box(view,  360, -30,  380, 0, 0, 0, 20, 30, 20, MAT_ASHLAR, 116, 110, 114, 0, BIAS_NONE);
+    draw_box(view,  330, -10,  372, 150, 0, 0, 16, 10, 14, MAT_ASHLAR, 110, 104, 108, 0, BIAS_NONE);
+
+    /* Ruined archway behind the Far Lantern: two pillars, one surviving
+     * lintel span, and a fallen block. */
+    draw_box(view, 150, -80, 440, 0, 0, 0, 18, 80, 18, MAT_ASHLAR, 120, 112, 116, 0, BIAS_NONE);
+    draw_box(view, 290, -80, 440, 0, 0, 0, 18, 80, 18, MAT_ASHLAR, 120, 112, 116, 0, BIAS_NONE);
+    draw_box(view, 185, -165, 440, 0, 0, 0, 35, 12, 18, MAT_ASHLAR, 120, 112, 116, 0, BIAS_NONE);
+    draw_box(view, 262, -14, 462, 200, 0, 0, 26, 14, 18, MAT_ASHLAR, 110, 104, 108, 0, BIAS_NONE);
+
+    /* The Far Lantern: a post, a flickering emissive lamp and a cap. */
+    draw_box(view, 220, -80, 300, 0, 0, 0, 8, 80, 8, MAT_IRON, 100, 96, 96, 0, BIAS_NONE);
+    draw_box(view, 220, -170, 300, 0, 0, 0, 23, 28, 23, MAT_NONE, 255, flicker, 65, 1, BIAS_NONE);
+    draw_box(view, 220, -202, 300, 0, 0, 0, 29, 7, 29, MAT_ASHLAR, 110, 104, 108, 0, BIAS_NONE);
+
+    /* Warm amber halo: an inner ring of bright emissive motes and an outer
+     * ring of dimmer ones that pulse with the flicker. */
+    draw_box(view, 258, -170, 300, 0, 0, 0, 6, 6, 6, MAT_NONE, 255, flicker, 60, 1, BIAS_NONE);
+    draw_box(view, 239, -170, 333, 0, 0, 0, 6, 6, 6, MAT_NONE, 255, flicker, 60, 1, BIAS_NONE);
+    draw_box(view, 201, -170, 333, 0, 0, 0, 6, 6, 6, MAT_NONE, 255, flicker, 60, 1, BIAS_NONE);
+    draw_box(view, 182, -170, 300, 0, 0, 0, 6, 6, 6, MAT_NONE, 255, flicker, 60, 1, BIAS_NONE);
+    draw_box(view, 201, -170, 267, 0, 0, 0, 6, 6, 6, MAT_NONE, 255, flicker, 60, 1, BIAS_NONE);
+    draw_box(view, 239, -170, 267, 0, 0, 0, 6, 6, 6, MAT_NONE, 255, flicker, 60, 1, BIAS_NONE);
+    draw_box(view, 284, -170, 300, 0, 0, 0, 4, 4, 4, MAT_NONE, 150, flicker / 2, 40, 1, BIAS_NONE);
+    draw_box(view, 252, -170, 355, 0, 0, 0, 4, 4, 4, MAT_NONE, 150, flicker / 2, 40, 1, BIAS_NONE);
+    draw_box(view, 188, -170, 355, 0, 0, 0, 4, 4, 4, MAT_NONE, 150, flicker / 2, 40, 1, BIAS_NONE);
+    draw_box(view, 156, -170, 300, 0, 0, 0, 4, 4, 4, MAT_NONE, 150, flicker / 2, 40, 1, BIAS_NONE);
+    draw_box(view, 188, -170, 245, 0, 0, 0, 4, 4, 4, MAT_NONE, 150, flicker / 2, 40, 1, BIAS_NONE);
+    draw_box(view, 252, -170, 245, 0, 0, 0, 4, 4, 4, MAT_NONE, 150, flicker / 2, 40, 1, BIAS_NONE);
 }
 
 static AldVec3 part_position(
@@ -528,19 +871,19 @@ static AldVec3 part_position(
 }
 
 static void draw_part(
-    MATRIX *view, const AldVec3 *base, int32_t facing,
+    const RenderView *view, const AldVec3 *base, int32_t facing,
     int32_t x, int32_t y, int32_t z, int32_t pitch, int32_t roll,
     int32_t hx, int32_t hy, int32_t hz,
-    int32_t r, int32_t g, int32_t b, int32_t emissive
+    int32_t material, int32_t r, int32_t g, int32_t b, int32_t emissive
 ) {
     AldVec3 position = part_position(base, facing, x, y, z);
     draw_box(
         view, position.x, position.y, position.z, facing, pitch, roll,
-        hx, hy, hz, r, g, b, emissive
+        hx, hy, hz, material, r, g, b, emissive, BIAS_NONE
     );
 }
 
-static void draw_player(MATRIX *view, const AldGame *game) {
+static void draw_player(const RenderView *view, const AldGame *game) {
     const AldPlayer *player = &game->player;
     int32_t walk = game->player_moving ?
         (isin((int32_t)((game->frame * 24) & (ALD_ANGLE_FULL - 1))) >> 3) : 0;
@@ -555,192 +898,156 @@ static void draw_player(MATRIX *view, const AldGame *game) {
         roll_pitch = (ROLL_FRAMES - player->state_time) * 170;
     }
 
+    /* Dark tattered cloak hanging from the shoulders down the back. */
     draw_part(view, &player->position, player->facing,
-        0, -82, 0, 0, roll_pitch, 28, 36, 18, 75, 100, 125, 0);
+        0, -72, -20, 0, roll_pitch, 22, 40, 3, MAT_CLOTH, 70, 66, 74, 0);
     draw_part(view, &player->position, player->facing,
-        0, -137, 0, 0, roll_pitch, 18, 18, 18, 145, 150, 155, 0);
+        -14, -24, -22, 0, roll_pitch, 6, 14, 3, MAT_CLOTH, 58, 54, 60, 0);
     draw_part(view, &player->position, player->facing,
-        -14, -32, 0, walk, roll_pitch, 10, 35, 12,  60, 65, 75, 0);
+        8, -20, -22, 0, roll_pitch, 5, 10, 3, MAT_CLOTH, 58, 54, 60, 0);
+
+    /* Torso, broad pauldrons and the visored great-helm with a pointed crest. */
     draw_part(view, &player->position, player->facing,
-        14, -32, 0, -walk, roll_pitch, 10, 35, 12,  60, 65, 75, 0);
+        0, -82, 0, 0, roll_pitch, 26, 30, 16, MAT_IRON, 120, 120, 132, 0);
     draw_part(view, &player->position, player->facing,
-        -38, -82, 0, -walk, roll_pitch, 10, 30, 10, 75, 100, 125, 0);
+        -30, -106, 0, 0, roll_pitch, 16, 9, 15, MAT_IRON, 130, 130, 142, 0);
     draw_part(view, &player->position, player->facing,
-        38, -82, 0, walk + attack_pitch, roll_pitch, 10, 30, 10, 75, 100, 125, 0);
+        30, -106, 0, 0, roll_pitch, 16, 9, 15, MAT_IRON, 130, 130, 142, 0);
     draw_part(view, &player->position, player->facing,
-        -46, -82, 12, -walk, roll_pitch, 8, 25, 20, 90, 75, 55, 0);
+        0, -137, 0, 0, roll_pitch, 18, 20, 17, MAT_IRON, 132, 132, 146, 0);
     draw_part(view, &player->position, player->facing,
-        48, -80, 38, attack_pitch, roll_pitch, 4, 5, 45, 190, 200, 210, 0);
+        0, -134, 16, 0, roll_pitch, 12, 4, 2, MAT_NONE, 20, 20, 24, 0);
+    draw_part(view, &player->position, player->facing,
+        0, -162, 0, 0, roll_pitch + 512, 5, 9, 5, MAT_IRON, 132, 132, 146, 0);
+
+    /* Legs and walk cycle. */
+    draw_part(view, &player->position, player->facing,
+        -14, -32, 0, walk, roll_pitch, 10, 35, 12, MAT_IRON, 90, 92, 104, 0);
+    draw_part(view, &player->position, player->facing,
+        14, -32, 0, -walk, roll_pitch, 10, 35, 12, MAT_IRON, 90, 92, 104, 0);
+
+    /* Left arm carries a heater shield: thin along Z, facing forward. */
+    draw_part(view, &player->position, player->facing,
+        -38, -82, 0, -walk, roll_pitch, 10, 30, 10, MAT_IRON, 110, 110, 122, 0);
+    draw_part(view, &player->position, player->facing,
+        -46, -78, 18, -walk, roll_pitch, 16, 26, 4, MAT_IRON, 118, 116, 126, 0);
+
+    /* Right arm holds a longsword with a crossguard. */
+    draw_part(view, &player->position, player->facing,
+        38, -82, 0, walk + attack_pitch, roll_pitch, 10, 30, 10, MAT_IRON, 110, 110, 122, 0);
+    draw_part(view, &player->position, player->facing,
+        48, -80, 46, attack_pitch, roll_pitch, 3, 4, 38, MAT_IRON, 150, 150, 160, 0);
+    draw_part(view, &player->position, player->facing,
+        48, -80, 10, attack_pitch, roll_pitch, 14, 3, 3, MAT_IRON, 96, 84, 70, 0);
+    draw_part(view, &player->position, player->facing,
+        48, -80, 0, attack_pitch, roll_pitch, 2, 3, 6, MAT_NONE, 40, 28, 24, 0);
 }
 
-static void draw_enemy(MATRIX *view, const AldGame *game) {
+static void draw_enemy(const RenderView *view, const AldGame *game) {
     const AldEnemy *enemy = &game->enemy;
     int32_t walk = (isin((int32_t)((game->frame * 18) & (ALD_ANGLE_FULL - 1))) >> 4);
     int32_t enemy_pitch = 0;
-    int32_t r = 125;
-    int32_t g =  70;
-    int32_t b = 55;
+    int32_t r = 104;
+    int32_t g = 96;
+    int32_t b = 100;
 
     if (enemy->state == ALD_ACTOR_DEAD) {
         return;
     }
     if (enemy->state == ALD_ACTOR_HURT && (enemy->state_time & 2)) {
-        r = 210;
-        g = 100;
+        r = 200;
+        g = 90;
+        b = 80;
     }
     if (enemy->state == ALD_ACTOR_WINDUP) {
         enemy_pitch = (WINDUP_FRAMES - enemy->state_time) * 24;
     }
 
+    /* Tattered cloak in worn cloth, then the dark armoured body and helm. */
     draw_part(view, &enemy->position, enemy->facing,
-        0, -78, 0, 0, 0, 30, 34, 20, r, g, b, 0);
+        0, -76, -20, 0, 0, 26, 40, 3, MAT_CLOTH, 62, 56, 60, 0);
     draw_part(view, &enemy->position, enemy->facing,
-        0, -130, 0, 0, 0, 19, 19, 19, 110, 100, 85, 0);
+        0, -78, 0, 0, 0, 30, 34, 20, MAT_IRON, r, g, b, 0);
     draw_part(view, &enemy->position, enemy->facing,
-        -15, -30, 0, walk, 0, 11, 30, 13,  70,  60,  50, 0);
+        0, -130, 0, 0, 0, 19, 19, 19, MAT_IRON, 110, 100, 90, 0);
     draw_part(view, &enemy->position, enemy->facing,
-        15, -30, 0, -walk, 0, 11, 30, 13,  70,  60,  50, 0);
+        -15, -30, 0, walk, 0, 11, 30, 13, MAT_IRON, 84, 80, 86, 0);
     draw_part(view, &enemy->position, enemy->facing,
-        -40, -80, 0, -walk - enemy_pitch, 0, 11, 30, 11, r, g, b, 0);
+        15, -30, 0, -walk, 0, 11, 30, 13, MAT_IRON, 84, 80, 86, 0);
     draw_part(view, &enemy->position, enemy->facing,
-        40, -80, 0, walk + enemy_pitch, 0, 11, 30, 11, r, g, b, 0);
+        -40, -80, 0, -walk - enemy_pitch, 0, 11, 30, 11, MAT_IRON, r, g, b, 0);
     draw_part(view, &enemy->position, enemy->facing,
-        46, -76, 38, enemy_pitch, 0, 5, 5, 40, 150, 130, 110, 0);
+        40, -80, 0, walk + enemy_pitch, 0, 11, 30, 11, MAT_IRON, r, g, b, 0);
+    draw_part(view, &enemy->position, enemy->facing,
+        46, -76, 38, enemy_pitch, 0, 5, 5, 40, MAT_IRON, 150, 130, 110, 0);
 
     if (enemy->state == ALD_ACTOR_WINDUP) {
         int32_t flash = (game->frame & 8) ? 255 : 130;
         draw_box(
             view, enemy->position.x, enemy->position.y - 185, enemy->position.z,
-            0, 0, 0, 7, 18, 7, flash,  40,  30, 1
+            0, 0, 0, 7, 18, 7, MAT_NONE, flash, 40, 30, 1, BIAS_NONE
         );
     }
 }
 
-static void append_character(
-    char **cursor, char *end, char value
-) {
-    if (*cursor < end - 1) {
-        **cursor = value;
-        ++*cursor;
-        **cursor = '\0';
-    }
-}
-
-static void append_text(
-    char **cursor, char *end, const char *text
-) {
-    while (*text != '\0') {
-        append_character(cursor, end, *text);
-        ++text;
-    }
-}
-
-static void append_integer(
-    char **cursor, char *end, int32_t value
-) {
-    char digits[12];
-    uint32_t magnitude;
-    int32_t count = 0;
-
-    if (value < 0) {
-        append_character(cursor, end, '-');
-        magnitude = (uint32_t)(-(value + 1)) + 1;
-    } else {
-        magnitude = (uint32_t)value;
-    }
-    do {
-        digits[count++] = (char)('0' + (magnitude % 10));
-        magnitude /= 10;
-    } while (magnitude != 0);
-    while (count > 0) {
-        append_character(cursor, end, digits[--count]);
-    }
-}
-
-static void format_vitals_status(
-    char *output, size_t capacity, int32_t stamina, int32_t health
-) {
-    char *cursor = output;
-    char *end = output + capacity;
-    if (capacity == 0) {
-        return;
-    }
-    output[0] = '\0';
-    append_text(&cursor, end, "STAMINA ");
-    append_integer(&cursor, end, stamina);
-    append_text(&cursor, end, "  HP ");
-    append_integer(&cursor, end, health);
-}
-
-static void format_death_status(
-    char *output, size_t capacity, const char *monster
-) {
-    char *cursor = output;
-    char *end = output + capacity;
-    if (capacity == 0) {
-        return;
-    }
-    output[0] = '\0';
-    append_text(&cursor, end, monster);
-    append_text(&cursor, end, " TAKES YOU - START");
-}
+/* ------------------------------------------------------------------------ */
+/* HUD                                                                      */
+/* ------------------------------------------------------------------------ */
 
 static void render_hud(const AldGame *game) {
     RenderContext *context = &renderer;
-    const char *town = alderich_lore_town_name("alderhelm");
+    const AldPlayer *player = &game->player;
+    const AldEnemy *enemy = &game->enemy;
     const char *monster = alderich_lore_monster_name("grey-wind");
-    const char *artifact = alderich_lore_artifact_name("far-lantern");
-    const char *hero = alderich_lore_hero_name("alderhelm-knight");
-    char status[96];
+    const char *banner = "ALDERHELM - OUTER GATE";
+    int32_t in_combat;
 
-    draw_tile(context, 4, 4, 184, 48, 1, 8, 10, 16);
-    draw_text(context, 8, 6, 0, "ALDERICH");
-    draw_text(context, 8, 14, 0, town);
-    draw_text(context, 8, 22, 0, monster);
-    draw_text(context, 8, 30, 0, artifact);
-    draw_text(context, 8, 38, 0, hero);
+    /* Souls-style vitals, top-left: HP (red) over stamina (green). */
+    draw_bar(context, 8, 8, 112, 5,
+        player->health, player->max_health, 190, 28, 28);
+    draw_bar(context, 8, 15, 112, 3,
+        player->stamina, player->max_stamina, 80, 180, 70);
 
-    draw_text(context, 194, 6, 0, monster);
-    draw_bar(context, 194, 18, 118, 6,
-        game->enemy.health, game->enemy.max_health, 170,  50, 45);
-    draw_text(context, 194, 28, 0, "ENEMY DUMMY");
-
-    draw_text(context, 8, 184, 0, "HP");
-    draw_bar(context, 28, 184, 100, 5,
-        game->player.health, game->player.max_health, 180,  50, 55);
-    draw_text(context, 8, 194, 0, "STAM");
-    draw_bar(context, 42, 194, 86, 5,
-        game->player.stamina, game->player.max_stamina,  70, 170, 80);
-    draw_text(context, 194, 184, 0, "FOE");
-    draw_bar(context, 222, 184, 90, 5,
-        game->enemy.health, game->enemy.max_health, 170,  50, 45);
-
-    if (game->enemy.state == ALD_ACTOR_WINDUP) {
-        draw_text(context, 194, 198, 0, "COUNTER!");
-    } else if (game->lock_on) {
-        draw_text(context, 194, 198, 0, "R1 SOFT LOCK");
-    } else if (game->player.state == ALD_ACTOR_ROLL) {
-        draw_text(context, 194, 198, 0, "INVULNERABLE");
-    } else {
-        draw_text(context, 194, 198, 0, "SQUARE: HIT");
+    /* Foe health, bottom-centre, only while locked on or in combat. */
+    in_combat = game->lock_on ||
+        enemy->state == ALD_ACTOR_WINDUP ||
+        enemy->state == ALD_ACTOR_HURT ||
+        enemy->state == ALD_ACTOR_RECOVER ||
+        player->state == ALD_ACTOR_ATTACK;
+    if (in_combat && enemy->state != ALD_ACTOR_DEAD &&
+        player->state != ALD_ACTOR_DEAD) {
+        if (monster != NULL) {
+            draw_text(context, text_center_x(monster), 200, 0, monster);
+        }
+        draw_bar(context, 80, 210, 160, 4,
+            enemy->health, enemy->max_health, 170, 40, 40);
     }
 
-    if (game->status == ALD_STATUS_DODGE) {
-        draw_text(context, 8, 206, 0, "DODGED");
-    } else if (game->status == ALD_STATUS_HIT) {
-        draw_text(context, 8, 206, 0, "HIT CONNECTED");
-    } else if (game->player.state == ALD_ACTOR_DEAD) {
-        format_death_status(status, sizeof(status), monster);
-        draw_text(context, 8, 206, 0, status);
-    } else {
-        format_vitals_status(
-            status, sizeof(status), game->player.stamina, game->player.health
-        );
-        draw_text(context, 8, 206, 0, status);
+    /* Area banner: fully visible for two seconds, then dithered out over the
+     * following second.  The debug font cannot alpha-blend, so the fade is a
+     * step-down in how often the text is drawn. */
+    {
+        uint32_t frame = game->frame;
+        int32_t show = 0;
+        if (frame < BANNER_SOLID_FRAMES) {
+            show = 1;
+        } else if (frame < BANNER_FADE_END) {
+            int32_t level = (int32_t)(BANNER_FADE_END - frame) / 20;
+            show = (int32_t)((frame >> 2) & 3) < level;
+        }
+        if (show) {
+            draw_text(context, text_center_x(banner), 40, 0, banner);
+        }
     }
-    draw_text(context, 8, 218, 0, "R1 LOCK  CIRCLE/CROSS: ROLL");
-    draw_text(context, 8, 228, 0, "D-PAD MOVE  L1+DPAD ORBIT");
+
+    if (player->state == ALD_ACTOR_DEAD) {
+        draw_text(context, text_center_x("YOU DIED"), 110, 0, "YOU DIED");
+    }
 }
+
+/* ------------------------------------------------------------------------ */
+/* Frame flow                                                               */
+/* ------------------------------------------------------------------------ */
 
 static void flip_buffers(void) {
     RenderBuffer *draw_buffer = &renderer.buffers[renderer.active];
@@ -776,16 +1083,23 @@ void render_init(void) {
 
     InitGeom();
     gte_SetGeomOffset(ALD_SCREEN_W / 2, ALD_SCREEN_H / 2);
-    gte_SetGeomScreen(ALD_SCREEN_W / 2);
+    /* Focal length 240 gives roughly a 67 x 53 degree view, which suits the
+     * low third-person camera. */
+    gte_SetGeomScreen(240);
     FntLoad(960, 0);
+    upload_textures();
     PutDrawEnv(&renderer.buffers[0].draw);
     SetDispMask(1);
 }
 
 void render_draw(const AldGame *game) {
-    MATRIX view;
+    RenderView view;
     make_view(&view, &game->camera_eye, &game->camera_target);
     draw_courtyard(&view, game);
+    draw_shadow(&view, &game->player.position, 34);
+    if (game->enemy.state != ALD_ACTOR_DEAD) {
+        draw_shadow(&view, &game->enemy.position, 44);
+    }
     draw_player(&view, game);
     draw_enemy(&view, game);
     render_hud(game);
