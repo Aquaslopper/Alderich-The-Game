@@ -96,6 +96,9 @@ RGB5 = Tuple[int, int, int]
 #            "frames" -> frames are packed sequentially over several pages
 #   vram_x : word x of page 0 (page n sits at vram_x + n * 64)
 #   defines: semantic frame names emitted into the header
+#   regions: ((name, u, v, w, h), ...) authored artwork rects inside a cell,
+#            emitted as ALD_<SHEET>_<NAME>_U/_V/_W/_H for HUD pieces that are
+#            drawn from part of a cell rather than all of it
 ATLASES: Dict[str, dict] = {
     "hero": dict(
         src=(4, 4, 64, 64),
@@ -165,6 +168,15 @@ ATLASES: Dict[str, dict] = {
             "COL_LEFT_CAP 0", "COL_RIGHT_CAP 1",
             "CELL_DIVIDER_ROW 1", "CELL_DIVIDER_COL 0",
             "CELL_BOSS_ROW 1", "CELL_BOSS_COL 1",
+        ),
+        # Authored artwork rects inside the padded cells.  A vitals cap is the
+        # twin-tower seal only (the cell's long rails would turn to mush at HUD
+        # size) and a foe-bar flourish is its solid core band, so each piece
+        # fills the rectangle it is drawn into instead of 1/6 of it.
+        regions=(
+            ("CAP_SEAL_LEFT", 29, 13, 29, 38),
+            ("CAP_SEAL_RIGHT", 198, 13, 29, 38),
+            ("FLOURISH", 134, 64 + 18, 116, 28),
         ),
     ),
 }
@@ -715,7 +727,8 @@ def pack_4bit_words(indices: Sequence[int]) -> List[int]:
 
 def write_header(
     sheet: Sheet, palette: Sequence[RGB5], page_words: Sequence[Sequence[int]],
-    defines: Sequence[str]
+    defines: Sequence[str],
+    regions: Sequence[Tuple[str, int, int, int, int]] = ()
 ) -> Path:
     name = sheet.name
     upper = name.upper()
@@ -786,6 +799,20 @@ def write_header(
         ])
     for define in defines:
         lines.append("#define ALD_%s_%s" % (upper, define))
+    if regions:
+        lines.extend([
+            "",
+            "/* Authored artwork rects inside the padded %dx%d cells (page pixel"
+            % (cell_w, cell_h),
+            " * coordinates): _U/_V is the top-left texel, _W/_H the size in",
+            " * texels.  HUD pieces drawn from these fill their rectangle with",
+            " * artwork instead of a fraction of the padded cell. */",
+        ])
+        for region_name, u0, v0, region_w, region_h in regions:
+            lines.append("#define ALD_%s_%s_U %d" % (upper, region_name, u0))
+            lines.append("#define ALD_%s_%s_V %d" % (upper, region_name, v0))
+            lines.append("#define ALD_%s_%s_W %d" % (upper, region_name, region_w))
+            lines.append("#define ALD_%s_%s_H %d" % (upper, region_name, region_h))
     lines.extend([
         "",
         "#define ALD_%s_CELL_U(col) ((col) * ALD_%s_CELL_W)" % (upper, upper),
@@ -943,7 +970,9 @@ def build_one(name: str) -> None:
     palette = build_clut(sheet.pages)
     page_indices = [quantize_page(page, palette) for page in sheet.pages]
     page_words = [pack_4bit_words(indices) for indices in page_indices]
-    header = write_header(sheet, palette, page_words, spec["defines"])
+    header = write_header(
+        sheet, palette, page_words, spec["defines"], spec.get("regions", ())
+    )
     preview = PREVIEW_DIR / ("quantized_%s.png" % name)
     write_preview(preview, sheet, palette, page_indices)
     if name == "hero":

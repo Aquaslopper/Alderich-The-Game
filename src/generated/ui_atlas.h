@@ -34,6 +34,23 @@
 #define ALD_UI_CELL_BOSS_ROW 1
 #define ALD_UI_CELL_BOSS_COL 1
 
+/* Authored artwork rects inside the padded 128x64 cells (page pixel
+ * coordinates): _U/_V is the top-left texel, _W/_H the size in
+ * texels.  HUD pieces drawn from these fill their rectangle with
+ * artwork instead of a fraction of the padded cell. */
+#define ALD_UI_CAP_SEAL_LEFT_U 29
+#define ALD_UI_CAP_SEAL_LEFT_V 13
+#define ALD_UI_CAP_SEAL_LEFT_W 29
+#define ALD_UI_CAP_SEAL_LEFT_H 38
+#define ALD_UI_CAP_SEAL_RIGHT_U 198
+#define ALD_UI_CAP_SEAL_RIGHT_V 13
+#define ALD_UI_CAP_SEAL_RIGHT_W 29
+#define ALD_UI_CAP_SEAL_RIGHT_H 38
+#define ALD_UI_FLOURISH_U 134
+#define ALD_UI_FLOURISH_V 82
+#define ALD_UI_FLOURISH_W 116
+#define ALD_UI_FLOURISH_H 28
+
 #define ALD_UI_CELL_U(col) ((col) * ALD_UI_CELL_W)
 #define ALD_UI_CELL_V(row) ((row) * ALD_UI_CELL_H)
 #define ALD_UI_U1(col) (ALD_UI_CELL_U(col) + ALD_UI_CELL_W - 1)
