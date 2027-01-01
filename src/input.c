@@ -2,7 +2,7 @@
 #include <psxapi.h>
 #include <psxpad.h>
 #include "input.h"
-#include "math.h"
+#include "ald_math.h"
 
 /* BIOS pad storage is prepared once, before the gameplay loop. */
 static uint32_t pad_buffers[2][9];
@@ -43,15 +43,19 @@ void input_poll(AldInput *input) {
         input->held = (uint16_t)(~pad->btn);
         input->pressed = (uint16_t)(input->held & ~previous_held);
 
-        if (input->held & PAD_LEFT) {
-            x = -128;
-        } else if (input->held & PAD_RIGHT) {
-            x = 128;
-        }
-        if (input->held & PAD_UP) {
-            y = -128;
-        } else if (input->held & PAD_DOWN) {
-            y = 128;
+        /* With L1 held the D-pad orbits the camera (see game.c), so it must
+         * not also walk the character.  The analog stick always moves. */
+        if (!(input->held & PAD_L1)) {
+            if (input->held & PAD_LEFT) {
+                x = -128;
+            } else if (input->held & PAD_RIGHT) {
+                x = 128;
+            }
+            if (input->held & PAD_UP) {
+                y = -128;
+            } else if (input->held & PAD_DOWN) {
+                y = 128;
+            }
         }
 
         if (pad->type == PAD_ID_ANALOG_STICK || pad->type == PAD_ID_ANALOG) {

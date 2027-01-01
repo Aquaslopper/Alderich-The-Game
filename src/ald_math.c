@@ -1,4 +1,4 @@
-#include "math.h"
+#include "ald_math.h"
 
 int32_t ald_abs(int32_t value) {
     return value < 0 ? -value : value;
@@ -34,11 +34,34 @@ uint32_t ald_isqrt(uint32_t value) {
     return result;
 }
 
+int32_t ald_mul(int32_t a, int32_t b) {
+    int32_t product = a * b;
+    if (product < 0) {
+        return -((-product + 2048) >> 12);
+    }
+    return (product + 2048) >> 12;
+}
+
+/* Halves both components until their squares fit in 32 bits, takes the root,
+ * then restores the scale.  Precision stays better than 1/16 world unit even
+ * for the largest deltas in the arena. */
+int32_t ald_length_xz(int32_t dx, int32_t dz) {
+    int32_t shift = 0;
+    uint32_t squared;
+
+    dx = ald_abs(dx);
+    dz = ald_abs(dz);
+    while (dx > 32767 || dz > 32767) {
+        dx >>= 1;
+        dz >>= 1;
+        ++shift;
+    }
+    squared = (uint32_t)(dx * dx + dz * dz);
+    return (int32_t)(ald_isqrt(squared) << shift);
+}
+
 int32_t ald_distance_xz(const AldVec3 *a, const AldVec3 *b) {
-    int32_t dx = a->x - b->x;
-    int32_t dz = a->z - b->z;
-    uint32_t squared = (uint32_t)(dx * dx + dz * dz);
-    return (int32_t)ald_isqrt(squared);
+    return ald_length_xz(a->x - b->x, a->z - b->z);
 }
 
 int32_t ald_angle_wrap(int32_t angle) {
@@ -128,16 +151,26 @@ static int32_t divide_rounded(int32_t numerator, int32_t denominator) {
 void ald_normalize_xz(int32_t *x, int32_t *z, int32_t magnitude) {
     int32_t dx = *x;
     int32_t dz = *z;
-    uint32_t squared = (uint32_t)(dx * dx + dz * dz);
-    uint32_t length = ald_isqrt(squared);
+    int32_t length;
+    int32_t unit_x;
+    int32_t unit_z;
 
+    while (dx > 32767 || dx < -32767 || dz > 32767 || dz < -32767) {
+        dx >>= 1;
+        dz >>= 1;
+    }
+    length = (int32_t)ald_isqrt((uint32_t)(dx * dx + dz * dz));
     if (length == 0) {
         *x = 0;
         *z = 0;
         return;
     }
-    *x = divide_rounded(dx * magnitude, (int32_t)length);
-    *z = divide_rounded(dz * magnitude, (int32_t)length);
+    /* Unit vector in 1.12, then scaled: keeps the direction precise for any
+     * magnitude while every intermediate stays inside 32 bits. */
+    unit_x = divide_rounded(dx * ALD_ONE, length);
+    unit_z = divide_rounded(dz * ALD_ONE, length);
+    *x = ald_mul(unit_x, magnitude);
+    *z = ald_mul(unit_z, magnitude);
 }
 
 void ald_rotate_xz(

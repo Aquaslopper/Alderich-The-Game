@@ -18,17 +18,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build unzip python3
 
-      - name: Download official PSn00bSDK Linux release
+      - name: Download official PSn00bSDK Linux release (pinned)
         env:
           GH_TOKEN: ${{ github.token }}
+          PSN00BSDK_TAG: v0.24
         run: |
-          gh release download --repo Lameguy64/PSn00bSDK \
-            --pattern '*Linux*.zip' --dir /tmp
+          gh release download "$PSN00BSDK_TAG" --repo Lameguy64/PSn00bSDK \
+            --pattern 'PSn00bSDK-0.24-Linux.zip' --dir /tmp
 
       - name: Extract PSn00bSDK
         run: |
           sudo mkdir -p /opt/psn00bsdk
-          sudo unzip -q -o /tmp/*Linux*.zip -d /opt/psn00bsdk
+          sudo unzip -q -o /tmp/PSn00bSDK-0.24-Linux.zip -d /opt/psn00bsdk
           echo "/opt/psn00bsdk/bin" >> "$GITHUB_PATH"
 
       - name: Compile the sample lore

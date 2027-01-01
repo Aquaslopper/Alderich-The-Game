@@ -23,4 +23,4 @@
 
 ## Agent Sandbox Execution Rules
 - **DO NOT run `npm`, `pip install psn00bsdk`, `cmake`, or `make` inside the agent's local sandbox.** The agent environment is for code generation only and does not have the MIPS PS1 cross-compiler installed.
-- All compilation happens exclusively inside `.github/workflows/build.yml` using the PSn00bSDK Docker container.
+- All compilation happens exclusively inside `.github/workflows/build.yml` on a GitHub-hosted `ubuntu-latest` runner. The workflow downloads the official, pinned PSn00bSDK release zip (`PSn00bSDK-0.24-Linux.zip` from tag `v0.24` of `Lameguy64/PSn00bSDK`, which bundles the `mipsel-none-elf` toolchain, `mkpsxiso` and the CMake `sdk.cmake` toolchain file), then builds with CMake + Ninja. There is no Docker container. When bumping the SDK, change the tag and asset name together in `build.yml`.

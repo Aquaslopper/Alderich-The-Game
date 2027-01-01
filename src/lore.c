@@ -56,3 +56,13 @@ const char *alderich_lore_faction_name(const char *id) {
     }
     return "Unknown";
 }
+
+const char *alderich_lore_monster_name_or(const char *id, const char *fallback) {
+    int32_t i;
+    for (i = 0; i < ALDERICH_LORE_MONSTERS_COUNT; ++i) {
+        if (id_is(alderich_lore_monsters[i].id, id)) {
+            return alderich_lore_monsters[i].name;
+        }
+    }
+    return fallback;
+}
