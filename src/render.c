@@ -122,11 +122,29 @@ typedef struct {
     uint8_t shade;
 } AldFace;
 
+/* One face's crop window inside its material cell, in page texels. */
+typedef struct {
+    uint8_t u0;
+    uint8_t v0;
+    uint8_t u1;
+    uint8_t v1;
+} UvRect;
+
+/* A material cell is always 64 texels tall; the u span differs (procedural
+ * pages carve a 64x64 body texture into two 32-wide columns).  ref_w/ref_h are
+ * the world footprint that the WHOLE cell is meant to cover: baked stonework
+ * uses them to keep the stone size constant across differently sized faces
+ * (see material_uv_rect). */
+#define ALD_MATERIAL_CELL_V 64
+#define ALD_MATERIAL_MIN_SPAN 8
+
 typedef struct {
     int32_t texture;
     int32_t uv_offset;
     int32_t uv_span;
     int32_t v_offset;
+    int32_t ref_w;
+    int32_t ref_h;
 } AldMaterial;
 
 typedef struct {
@@ -221,18 +239,74 @@ static uint16_t ui_tpage;
 static uint16_t ui_clut;
 static uint32_t texture_words[(TEX_SIZE * TEX_SIZE) / 2];
 
+/* texture, u0, u span, v0, ref_w, ref_h.  The reference footprint is the face
+ * size that shows one whole cell: a 108x120 battlement stone face, one texel
+ * per unit for the procedural iron, and (for the carved arch trim) smaller than
+ * any voussoir face, so every trim block keeps the whole motif. */
 static const AldMaterial materials[6] = {
-    { 0, 0, 63 },   /* MAT_COBBLE: weathered flagstone */
-    { 1, 0, 63 },   /* MAT_ASHLAR: dark ashlar brick */
-    { 2, 0, 31 },   /* MAT_IRON: hammered iron */
-    { 2, 32, 31, 0 },   /* MAT_CLOTH: worn cloth */
-    { 3, 128, 63, 0 },  /* MAT_ENV_STONE: environment ashlar */
-    { 3, 0, 63, 64 }    /* MAT_ENV_ARCH: environment arch trim */
+    { 0, 0, 63, 0, 108, 120 },      /* MAT_COBBLE: weathered flagstone */
+    { 1, 0, 63, 0, 108, 120 },      /* MAT_ASHLAR: dark ashlar brick */
+    { 2, 0, 31, 0, 32, 64 },        /* MAT_IRON: hammered iron */
+    { 2, 32, 31, 0, 32, 64 },       /* MAT_CLOTH: worn cloth */
+    { 3, 128, 63, 0, 108, 120 },    /* MAT_ENV_STONE: environment ashlar */
+    { 3, 0, 63, 64, 16, 16 }        /* MAT_ENV_ARCH: environment arch trim */
 };
 
 /* Quad corners: u is 0 or the material span, v is 0 or 63. */
 static const int32_t corner_u[4] = { 0, 1, 1, 0 };
 static const int32_t corner_v[4] = { 0, 0, 1, 1 };
+
+/* Crop window for one face of a baked mesh, chosen so the stone size stays the
+ * same on every face.  Stretching one whole 64x64 cell over every quad meant a
+ * 22x24 merlon showed its bricks five times smaller than the 108x120 wall next
+ * to it ("some stones look tiny"); instead a face covering ref_w x ref_h world
+ * units takes the whole cell and a smaller face takes a centred sub-rect of it,
+ * so texels per unit are constant.  Divide-by-reference is fine here: this runs
+ * only while the static mesh is baked in render_init(), never per frame. */
+static UvRect material_uv_rect(
+    const AldMaterial *mat, int32_t world_u, int32_t world_v
+) {
+    UvRect uv;
+    int32_t cell_u = mat->uv_span + 1;
+    int32_t span_u = (cell_u * world_u) / mat->ref_w;
+    int32_t span_v = (ALD_MATERIAL_CELL_V * world_v) / mat->ref_h;
+
+    if (span_u > cell_u) {
+        span_u = cell_u;
+    }
+    if (span_v > ALD_MATERIAL_CELL_V) {
+        span_v = ALD_MATERIAL_CELL_V;
+    }
+    if (span_u < ALD_MATERIAL_MIN_SPAN) {
+        span_u = ALD_MATERIAL_MIN_SPAN;
+    }
+    if (span_v < ALD_MATERIAL_MIN_SPAN) {
+        span_v = ALD_MATERIAL_MIN_SPAN;
+    }
+    uv.u0 = (uint8_t)(mat->uv_offset + ((cell_u - span_u) >> 1));
+    uv.v0 = (uint8_t)(mat->v_offset + ((ALD_MATERIAL_CELL_V - span_v) >> 1));
+    uv.u1 = (uint8_t)(uv.u0 + span_u - 1);
+    uv.v1 = (uint8_t)(uv.v0 + span_v - 1);
+    return uv;
+}
+
+/* u of one corner of a face: the face's own crop window when the geometry was
+ * baked (static stonework), the material's full cell otherwise. */
+static int32_t face_u(const AldMaterial *mat, const UvRect *uv, int32_t corner) {
+    if (uv != NULL) {
+        return corner_u[corner] ? uv->u1 : uv->u0;
+    }
+    return mat->uv_offset + (corner_u[corner] ? mat->uv_span : 0);
+}
+
+/* v of one corner of a face (always the cell's top or bottom row when the
+ * material's whole cell is sampled). */
+static int32_t face_v(const AldMaterial *mat, const UvRect *uv, int32_t corner) {
+    if (uv != NULL) {
+        return corner_v[corner] ? uv->v1 : uv->v0;
+    }
+    return mat->v_offset + (corner_v[corner] ? 63 : 0);
+}
 
 /* Box faces list vertices so that the front side is the one facing the
  * viewer (GTE nclip > 0).  Vertex layout: 0-3 at z = -h, 4-7 at z = +h, the
@@ -962,8 +1036,8 @@ static int32_t emit_quad(
             quad->x[0], quad->y[0], quad->x[1], quad->y[1],
             quad->x[3], quad->y[3], quad->x[2], quad->y[2]
         );
-        /* UVs are texel coordinates in the material's page: the cell offset
-         * (uv_offset / v_offset) plus the 0..63 face span, so at most 255. */
+        /* UVs are page texels: either the material's whole cell or the baked
+         * face's crop window, both already resolved into [0,255]. */
         setUV4(
             polygon,
             quad->u[0], quad->v[0], quad->u[1], quad->v[1],
@@ -1004,10 +1078,12 @@ static int32_t emit_quad(
  * UVs are assigned by corner *position* (0..3) below, never by vertex index,
  * so callers that share vertices across faces/tiles (the floor grid) still
  * sample local page UVs u,v in [0,63] on every quad -- never i*64 across
- * tiles, which would spill past the 64x64 page at u >= 64 / v >= 64. */
+ * tiles, which would spill past the 64x64 page at u >= 64 / v >= 64.  A
+ * non-NULL uv replaces the material cell with that face's baked crop window so
+ * every stone face keeps the same texel density. */
 static int32_t emit_projected_quad(
     const MeshStyle *style, int32_t forced_slot, const AldMaterial *mat,
-    const uint32_t *sxy, const int32_t *sz,
+    const UvRect *uv, const uint32_t *sxy, const int32_t *sz,
     int32_t i0, int32_t i1, int32_t i2, int32_t i3, int32_t shade
 ) {
     ScreenQuad quad;
@@ -1030,8 +1106,8 @@ static int32_t emit_projected_quad(
     for (p = 0; p < 4; ++p) {
         quad.x[p] = (int16_t)(sxy[indices[p]] & 0xFFFF);
         quad.y[p] = (int16_t)(sxy[indices[p]] >> 16);
-        quad.u[p] = mat->uv_offset + (corner_u[p] ? mat->uv_span : 0);
-        quad.v[p] = mat->v_offset + (corner_v[p] ? 63 : 0);
+        quad.u[p] = face_u(mat, uv, p);
+        quad.v[p] = face_v(mat, uv, p);
     }
     quad.depth = (sz[i0] + sz[i1] + sz[i2] + sz[i3]) >> 2;
     quad.shade = shade;
@@ -1042,7 +1118,7 @@ static int32_t emit_projected_quad(
  * all lie in front of the near plane.  NCLIP rejects back faces in hardware. */
 static int32_t emit_projected_triangle(
     const MeshStyle *style, int32_t forced_slot, const AldMaterial *mat,
-    const uint32_t *sxy, const int32_t *sz,
+    const UvRect *uv, const uint32_t *sxy, const int32_t *sz,
     const int32_t *indices, int32_t c0, int32_t c1, int32_t c2, int32_t shade
 ) {
     ScreenTri tri;
@@ -1064,12 +1140,12 @@ static int32_t emit_projected_triangle(
     tri.y[1] = (int16_t)(sxy[b] >> 16);
     tri.x[2] = (int16_t)(sxy[c] & 0xFFFF);
     tri.y[2] = (int16_t)(sxy[c] >> 16);
-    tri.u[0] = mat->uv_offset + (corner_u[c0] ? mat->uv_span : 0);
-    tri.v[0] = mat->v_offset + (corner_v[c0] ? 63 : 0);
-    tri.u[1] = mat->uv_offset + (corner_u[c1] ? mat->uv_span : 0);
-    tri.v[1] = mat->v_offset + (corner_v[c1] ? 63 : 0);
-    tri.u[2] = mat->uv_offset + (corner_u[c2] ? mat->uv_span : 0);
-    tri.v[2] = mat->v_offset + (corner_v[c2] ? 63 : 0);
+    tri.u[0] = face_u(mat, uv, c0);
+    tri.v[0] = face_v(mat, uv, c0);
+    tri.u[1] = face_u(mat, uv, c1);
+    tri.v[1] = face_v(mat, uv, c1);
+    tri.u[2] = face_u(mat, uv, c2);
+    tri.v[2] = face_v(mat, uv, c2);
     tri.depth = (sz[a] + sz[b] + sz[c]) / 3;
     tri.shade = shade;
     return emit_triangle(style, forced_slot, &tri);
@@ -1080,7 +1156,7 @@ static int32_t emit_projected_triangle(
  * the GTE with an identity matrix. */
 static int32_t emit_clipped_face(
     const MeshStyle *style, int32_t forced_slot, const AldMaterial *mat,
-    const MATRIX *mv, const SVECTOR *vertices,
+    const UvRect *uv, const MATRIX *mv, const SVECTOR *vertices,
     const int32_t *indices, int32_t count, int32_t shade
 ) {
     ClipVertex input[4];
@@ -1097,8 +1173,8 @@ static int32_t emit_clipped_face(
                           mv->m[1][2] * v->vz) >> 12) + mv->t[1];
         input[j].p.vz = ((mv->m[2][0] * v->vx + mv->m[2][1] * v->vy +
                           mv->m[2][2] * v->vz) >> 12) + mv->t[2];
-        input[j].u = mat->uv_offset + (corner_u[j] ? mat->uv_span : 0);
-        input[j].v = mat->v_offset + (corner_v[j] ? 63 : 0);
+        input[j].u = face_u(mat, uv, j);
+        input[j].v = face_v(mat, uv, j);
     }
 
     clipped_count = clip_near_polygon(input, count, clipped);
@@ -1263,17 +1339,19 @@ static void draw_mesh(
             if (count == 4) {
                 /* One POLY_FT4/POLY_F4 + one nclip for the whole face. */
                 ok = emit_projected_quad(
-                    style, forced_slot, mat, sxy, sz,
+                    style, forced_slot, mat, NULL, sxy, sz,
                     indices[0], indices[1], indices[2], indices[3], face->shade
                 );
             } else {
                 ok = emit_projected_triangle(
-                    style, forced_slot, mat, sxy, sz, indices, 0, 1, 2, face->shade
+                    style, forced_slot, mat, NULL, sxy, sz, indices, 0, 1, 2,
+                    face->shade
                 );
             }
         } else if (in_front > 0) {
             ok = emit_clipped_face(
-                style, forced_slot, mat, &mv, vertices, indices, count, face->shade
+                style, forced_slot, mat, NULL, &mv, vertices, indices, count,
+                face->shade
             );
         }
     }
@@ -1590,6 +1668,7 @@ typedef struct {
     uint8_t shade;
     uint8_t style;          /* index into static_styles[] */
     uint8_t pad;
+    UvRect uv;              /* baked crop window (constant stone size) */
 } StaticFace;
 
 typedef struct {
@@ -1675,6 +1754,15 @@ static void static_chunk_end(void) {
     chunk->radius = radius + 8;
 }
 
+/* Whole-unit distance between two baked vertices, as a face extent. */
+static int32_t static_vertex_span(int32_t a, int32_t b) {
+    int32_t dx = (int32_t)static_verts[a].vx - static_verts[b].vx;
+    int32_t dy = (int32_t)static_verts[a].vy - static_verts[b].vy;
+    int32_t dz = (int32_t)static_verts[a].vz - static_verts[b].vz;
+
+    return (int32_t)ald_isqrt((uint32_t)(dx * dx + dy * dy + dz * dz));
+}
+
 /* Bakes one tapered prism (same 8-vertex layout/winding as draw_prism_at)
  * into world space: local corners are rotated by the Euler angles (init
  * only, never per frame) and translated to the box centre. */
@@ -1748,15 +1836,23 @@ static void static_add_prism(
     static_vert_count += 8;
 
     for (f = 0; f < 6; ++f) {
+        const AldFace *source = &box_faces[f];
         StaticFace *face = &static_faces[static_face_count++];
-        face->v0 = (int16_t)(start + box_faces[f].v0);
-        face->v1 = (int16_t)(start + box_faces[f].v1);
-        face->v2 = (int16_t)(start + box_faces[f].v2);
-        face->v3 = (int16_t)(start + box_faces[f].v3);
-        face->sides = box_faces[f].sides;
-        face->shade = box_faces[f].shade;
+        face->v0 = (int16_t)(start + source->v0);
+        face->v1 = (int16_t)(start + source->v1);
+        face->v2 = (int16_t)(start + source->v2);
+        face->v3 = (int16_t)(start + source->v3);
+        face->sides = source->sides;
+        face->shade = source->shade;
         face->style = (uint8_t)style_index;
         face->pad = 0;
+        /* Corner 0->1 is the face's u axis and 0->3 its v axis, matching the
+         * corner_u/corner_v assignment in the emit path. */
+        face->uv = material_uv_rect(
+            &materials[static_styles[style_index].material],
+            static_vertex_span(start + source->v0, start + source->v1),
+            static_vertex_span(start + source->v0, start + source->v3)
+        );
     }
 }
 
@@ -1968,19 +2064,19 @@ static void draw_static_courtyard(const RenderView *view) {
             if (in_front == count) {
                 if (count == 4) {
                     ok = emit_projected_quad(
-                        style, 0, mat, static_sxy, static_sz,
+                        style, 0, mat, &face->uv, static_sxy, static_sz,
                         indices[0], indices[1], indices[2], indices[3],
                         face->shade
                     );
                 } else {
                     ok = emit_projected_triangle(
-                        style, 0, mat, static_sxy, static_sz, indices,
+                        style, 0, mat, &face->uv, static_sxy, static_sz, indices,
                         0, 1, 2, face->shade
                     );
                 }
             } else if (in_front > 0) {
                 ok = emit_clipped_face(
-                    style, 0, mat, &mv, static_verts, indices, count,
+                    style, 0, mat, &face->uv, &mv, static_verts, indices, count,
                     face->shade
                 );
             } else {
@@ -2013,6 +2109,19 @@ static void sprite_cell_set(
     cell->v1 = (uint8_t)(v + h - 1);
     cell->tpage = tpage;
     cell->clut = clut;
+}
+
+/* Sprite cell covering only the opaque artwork of one fx frame (page texels).
+ * The fx cells are padded to 64x64: sampling the whole cell left the flame at
+ * 28x50 of a 48x56 billboard and the impact spark at 46x44 of a 40x40 one, so
+ * both drew noticeably smaller than their billboard. */
+static void sprite_cell_fx(SpriteCell *cell, int32_t frame) {
+    sprite_cell_set(
+        cell, fx_tpage, fx_clut,
+        ald_fx_frame_u0[frame], ald_fx_frame_v0[frame],
+        ald_fx_frame_u1[frame] - ald_fx_frame_u0[frame] + 1,
+        ald_fx_frame_v1[frame] - ald_fx_frame_v0[frame] + 1
+    );
 }
 
 /* Corner order of every billboard: 0 TL, 1 TR, 2 BL, 3 BR -- exactly the
@@ -2173,12 +2282,14 @@ static void draw_lantern(const RenderView *view, int32_t flicker, int32_t flame_
     base.x = ALD_FX(ALD_LANTERN_X);
     base.y = ALD_FX(-166);
     base.z = ALD_FX(ALD_LANTERN_Z);
-    sprite_cell_set(
-        &cell, fx_tpage, fx_clut,
-        ALD_FX_CELL_U(ALD_FX_COL_FLAME0 + flame_frame), ALD_FX_CELL_V(ALD_FX_ROW_FLAME),
-        ALD_FX_CELL_W, ALD_FX_CELL_H
+    sprite_cell_fx(
+        &cell,
+        ALD_FX_ROW_FLAME * ALD_FX_COLS + ALD_FX_COL_FLAME0 + flame_frame
     );
-    draw_billboard(view, &base, 24, 56, &cell, 0, 136, 128, 120, BIAS_EFFECT);
+    /* 28x50 units: the flame artwork's own proportions, not the padded cell's
+     * square, and the same height the visible flame had before so it still
+     * sits under the lantern roof. */
+    draw_billboard(view, &base, 14, 50, &cell, 0, 136, 128, 120, BIAS_EFFECT);
 }
 
 static void draw_courtyard(const RenderView *view, const AldGame *game) {
@@ -2486,11 +2597,7 @@ static void draw_hit_spark(const RenderView *view, const AldGame *game) {
     base.y -= ALD_FX(92);       /* spark centre, chest height */
     base.y += ALD_FX(20);       /* billboard bottom: 40 units tall, centred */
 
-    sprite_cell_set(
-        &cell, fx_tpage, fx_clut,
-        ALD_FX_CELL_U(ALD_FX_COL_HIT_SPARK), ALD_FX_CELL_V(ALD_FX_ROW_ACTION),
-        ALD_FX_CELL_W, ALD_FX_CELL_H
-    );
+    sprite_cell_fx(&cell, ALD_FX_ROW_ACTION * ALD_FX_COLS + ALD_FX_COL_HIT_SPARK);
     draw_billboard(view, &base, 20, 40, &cell, 0, 255, 240, 170, BIAS_EFFECT);
 }
 
@@ -2626,23 +2733,31 @@ static void render_profiler_hud(RenderContext *context) {
     draw_text(context, x + 2, 13, HUD_TEXT_SLOT, prim_line);
 }
 
-/* One gothic frame piece from the ui atlas, drawn over the HUD bars.  The
- * atlas cell is stretched to the requested rectangle (nearest sampling). */
-static void draw_ui_piece(int32_t x, int32_t y, int32_t w, int32_t h, int32_t u, int32_t v) {
+/* One gothic frame piece from the ui atlas, drawn over the HUD bars.  A piece
+ * samples its own baked crop window, never the whole 128x64 cell: squeezing a
+ * full cell into a 16x16 vitals cap shrank the spire and its rails to a
+ * four-texel smudge (the "tiny health bar sprite").  The window is stretched to
+ * the requested rectangle with nearest sampling. */
+static void draw_ui_piece(int32_t x, int32_t y, int32_t w, int32_t h, int32_t piece) {
     POLY_FT4 *poly = (POLY_FT4 *)allocate_primitive(
         &renderer, HUD_TEXT_SLOT, sizeof(POLY_FT4)
     );
+    int32_t u0;
+    int32_t v0;
+    int32_t u1;
+    int32_t v1;
+
     if (poly == NULL) {
         return;
     }
+    u0 = ald_ui_piece_u0[piece];
+    v0 = ald_ui_piece_v0[piece];
+    u1 = ald_ui_piece_u1[piece];
+    v1 = ald_ui_piece_v1[piece];
     setPolyFT4(poly);
     setRGB0(poly, 128, 128, 128);
     setXY4(poly, x, y, x + w - 1, y, x, y + h - 1, x + w - 1, y + h - 1);
-    setUV4(
-        poly,
-        u, v, u + ALD_UI_CELL_W - 1, v,
-        u, v + ALD_UI_CELL_H - 1, u + ALD_UI_CELL_W - 1, v + ALD_UI_CELL_H - 1
-    );
+    setUV4(poly, u0, v0, u1, v0, u0, v1, u1, v1);
     poly->tpage = ui_tpage;
     poly->clut = ui_clut;
 }
@@ -2653,15 +2768,15 @@ static void render_hud(const RenderView *view, const AldGame *game) {
     const AldEnemy *enemy = &game->enemy;
     int32_t in_combat;
 
-    /* Souls-style vitals, top-left: HP (red) over stamina (green). */
-    draw_bar(context, 8, 8, 112, 5,
+    /* Souls-style vitals, top-left: HP (red) over stamina (green), framed by
+     * the two gothic spire caps.  The bars sit between the caps instead of
+     * under them so the ornament stays readable at 320x240. */
+    draw_bar(context, 20, 8, 96, 5,
         player->health, player->max_health, 190, 28, 28);
-    draw_bar(context, 8, 15, 112, 3,
+    draw_bar(context, 20, 15, 96, 3,
         player->stamina, player->max_stamina, 80, 180, 70);
-    draw_ui_piece(0, 4, 16, 16, ALD_UI_CELL_U(ALD_UI_COL_LEFT_CAP),
-        ALD_UI_CELL_V(0));
-    draw_ui_piece(120, 4, 16, 16, ALD_UI_CELL_U(ALD_UI_COL_RIGHT_CAP),
-        ALD_UI_CELL_V(0));
+    draw_ui_piece(0, 2, 20, 22, ALD_UI_PIECE_CAP_LEFT);
+    draw_ui_piece(116, 2, 20, 22, ALD_UI_PIECE_CAP_RIGHT);
 
     /* Foe health, bottom-centre, only while locked on or in combat. */
     in_combat = game->lock_on ||
@@ -2673,12 +2788,10 @@ static void render_hud(const RenderView *view, const AldGame *game) {
         player->state != ALD_ACTOR_DEAD) {
         draw_text(context, text_center_x(monster_label), 200, HUD_TEXT_SLOT,
             monster_label);
-        draw_ui_piece(72, 206, 176, 16, ALD_UI_CELL_U(ALD_UI_CELL_BOSS_COL),
-            ALD_UI_CELL_V(ALD_UI_CELL_BOSS_ROW));
+        draw_ui_piece(72, 206, 176, 16, ALD_UI_PIECE_BOSS);
         draw_bar(context, 80, 210, 160, 4,
             enemy->health, enemy->max_health, 170, 40, 40);
-        draw_ui_piece(72, 222, 176, 8, ALD_UI_CELL_U(ALD_UI_CELL_DIVIDER_COL),
-            ALD_UI_CELL_V(ALD_UI_CELL_DIVIDER_ROW));
+        draw_ui_piece(72, 222, 176, 8, ALD_UI_PIECE_DIVIDER);
     }
 
     /* Area banner: fully visible for two seconds, then dithered out over the

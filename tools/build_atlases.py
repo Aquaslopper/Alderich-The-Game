@@ -149,6 +149,9 @@ ATLASES: Dict[str, dict] = {
         chroma=True,
         layout="grid",
         vram_x=576,
+        # The flame/spark billboards sample each frame's opaque artwork rect so
+        # the sprites fill their quads instead of the padded 64x64 cell.
+        content_rects=True,
         defines=(
             "ROW_FLAME 0", "ROW_ACTION 1",
             "COL_FLAME0 0", "COL_FLAME1 1", "COL_FLAME2 2", "COL_FLAME3 3",
@@ -165,6 +168,16 @@ ATLASES: Dict[str, dict] = {
             "COL_LEFT_CAP 0", "COL_RIGHT_CAP 1",
             "CELL_DIVIDER_ROW 1", "CELL_DIVIDER_COL 0",
             "CELL_BOSS_ROW 1", "CELL_BOSS_COL 1",
+        ),
+        # HUD pieces are crop windows of a cell, NOT the whole cell: a 128x64
+        # cell forced into a 16x16 health-bar cap shrinks the gothic spire to a
+        # smudge.  "content" is the opaque artwork box, "square_start"/"square_end"
+        # take the square ornamental end of the box (the cap spire/keep).
+        pieces=(
+            ("CAP_LEFT", 0, 0, "square_start"),
+            ("CAP_RIGHT", 0, 1, "square_end"),
+            ("DIVIDER", 1, 0, "content"),
+            ("BOSS", 1, 1, "content"),
         ),
     ),
 }
@@ -413,6 +426,10 @@ class Sheet:
         self.frame_page = [0] * self.frames
         self.frame_u = [0] * self.frames
         self.frame_v = [0] * self.frames
+        # Opaque artwork rect of every frame, in page texel coordinates.
+        self.frame_content = [(0, 0, self.cell_w - 1, self.cell_h - 1)] * self.frames
+        # Named crop windows (HUD pieces) -> (name, u0, v0, u1, v1).
+        self.pieces: List[Tuple[str, int, int, int, int]] = []
         # Roll pivots: 0..128 of the content box (128 == full width/height).
         self.pivot_x = [0] * self.frames     # from the content box left edge
         self.pivot_y = [0] * self.frames     # above the content box bottom row
@@ -458,6 +475,20 @@ class Sheet:
             self.pack_frames(cells, boxes)
         else:
             self.pack_grid(cells)
+        self.build_pieces()
+
+    def build_pieces(self) -> None:
+        """Resolve the named HUD crop windows of this sheet."""
+        for name, row, col, mode in self.spec.get("pieces", ()):
+            u0, v0, u1, v1 = self.frame_content[row * self.cols + col]
+            if mode == "square_start":
+                u1 = min(u1, u0 + (v1 - v0))
+            elif mode == "square_end":
+                u0 = max(u0, u1 - (v1 - v0))
+            elif mode != "content":
+                raise ValueError("%s: unknown piece mode %r"
+                                 % (self.name, mode))
+            self.pieces.append((name, u0, v0, u1, v1))
 
     def pack_grid(self, cells: Sequence[Sequence[Optional[RGB]]]) -> None:
         """Flat sheets keep their source grid on a single page, copied 1:1."""
@@ -473,6 +504,12 @@ class Sheet:
                 self.frame_page[index] = 0
                 self.frame_u[index] = ox
                 self.frame_v[index] = oy
+                box = content_box(cells[index], self.cell_w, self.cell_h)
+                if box is None:
+                    box = (0, 0, self.cell_w - 1, self.cell_h - 1)
+                self.frame_content[index] = (
+                    ox + box[0], oy + box[1], ox + box[2], oy + box[3]
+                )
                 for y in range(self.cell_h):
                     src_row = y * self.cell_w
                     dst_row = (oy + y) * PAGE_W + ox
@@ -531,6 +568,9 @@ class Sheet:
             self.frame_page[index] = page
             self.frame_u[index] = ox
             self.frame_v[index] = oy
+            self.frame_content[index] = (
+                ox + rect[0], oy + rect[1], ox + rect[2], oy + rect[3]
+            )
             target = self.pages[page]
             for y in range(self.cell_h):
                 src_row = y * self.cell_w
@@ -798,6 +838,40 @@ def write_header(
         % (upper, upper, upper),
         "",
     ])
+    if sheet.spec.get("content_rects") and sheet.layout != "frames":
+        lines.extend([
+            "/* Opaque artwork rect of every frame, in page texels: sprites sample",
+            " * exactly this window instead of the padded cell. */",
+            "static const uint8_t ald_%s_frame_u0[ALD_%s_FRAMES] = {" % (name, upper),
+            "    " + ", ".join("%d" % rect[0] for rect in sheet.frame_content) + ",",
+            "};",
+            "static const uint8_t ald_%s_frame_v0[ALD_%s_FRAMES] = {" % (name, upper),
+            "    " + ", ".join("%d" % rect[1] for rect in sheet.frame_content) + ",",
+            "};",
+            "static const uint8_t ald_%s_frame_u1[ALD_%s_FRAMES] = {" % (name, upper),
+            "    " + ", ".join("%d" % rect[2] for rect in sheet.frame_content) + ",",
+            "};",
+            "static const uint8_t ald_%s_frame_v1[ALD_%s_FRAMES] = {" % (name, upper),
+            "    " + ", ".join("%d" % rect[3] for rect in sheet.frame_content) + ",",
+            "};",
+            "",
+        ])
+    if sheet.pieces:
+        lines.append("#define ALD_%s_PIECE_COUNT %d" % (upper, len(sheet.pieces)))
+        for index, piece in enumerate(sheet.pieces):
+            lines.append("#define ALD_%s_PIECE_%s %d" % (upper, piece[0], index))
+        lines.append("")
+        for field, slot in (("u0", 1), ("v0", 2), ("u1", 3), ("v1", 4)):
+            lines.append(
+                "static const uint8_t ald_%s_piece_%s[ALD_%s_PIECE_COUNT] = {"
+                % (name, field, upper)
+            )
+            lines.append(
+                "    " + ", ".join("%d" % piece[slot] for piece in sheet.pieces) + ","
+            )
+            lines.append("};")
+        lines.append("")
+
     if sheet.layout == "frames":
         lines.extend([
             "/* Per-frame page, texel origin and billboard pivot.  The pivot is",

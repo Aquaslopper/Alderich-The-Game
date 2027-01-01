@@ -39,6 +39,25 @@
 #define ALD_UI_U1(col) (ALD_UI_CELL_U(col) + ALD_UI_CELL_W - 1)
 #define ALD_UI_V1(row) (ALD_UI_CELL_V(row) + ALD_UI_CELL_H - 1)
 
+#define ALD_UI_PIECE_COUNT 4
+#define ALD_UI_PIECE_CAP_LEFT 0
+#define ALD_UI_PIECE_CAP_RIGHT 1
+#define ALD_UI_PIECE_DIVIDER 2
+#define ALD_UI_PIECE_BOSS 3
+
+static const uint8_t ald_ui_piece_u0[ALD_UI_PIECE_COUNT] = {
+    29, 189, 6, 134,
+};
+static const uint8_t ald_ui_piece_v0[ALD_UI_PIECE_COUNT] = {
+    13, 13, 86, 82,
+};
+static const uint8_t ald_ui_piece_u1[ALD_UI_PIECE_COUNT] = {
+    66, 226, 121, 249,
+};
+static const uint8_t ald_ui_piece_v1[ALD_UI_PIECE_COUNT] = {
+    50, 50, 105, 109,
+};
+
 static const uint16_t ald_ui_clut[ALD_UI_CLUT_COUNT] = {
     0x0000, 0x0822, 0x1044, 0x1484, 0x14a6, 0x1ca6, 0x1ce7, 0x2109, 0x214b, 0x218e, 0x2929, 0x316b, 0x31f1, 0x35ad, 0x3dce, 0x4631
 };

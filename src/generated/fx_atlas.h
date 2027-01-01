@@ -43,6 +43,21 @@
 #define ALD_FX_U1(col) (ALD_FX_CELL_U(col) + ALD_FX_CELL_W - 1)
 #define ALD_FX_V1(row) (ALD_FX_CELL_V(row) + ALD_FX_CELL_H - 1)
 
+/* Opaque artwork rect of every frame, in page texels: sprites sample
+ * exactly this window instead of the padded cell. */
+static const uint8_t ald_fx_frame_u0[ALD_FX_FRAMES] = {
+    18, 80, 144, 210, 10, 70, 136, 206,
+};
+static const uint8_t ald_fx_frame_v0[ALD_FX_FRAMES] = {
+    8, 6, 14, 8, 74, 72, 72, 74,
+};
+static const uint8_t ald_fx_frame_u1[ALD_FX_FRAMES] = {
+    45, 111, 175, 239, 55, 121, 183, 241,
+};
+static const uint8_t ald_fx_frame_v1[ALD_FX_FRAMES] = {
+    57, 57, 57, 57, 117, 119, 119, 119,
+};
+
 static const uint16_t ald_fx_clut[ALD_FX_CLUT_COUNT] = {
     0x0000, 0x10f8, 0x117b, 0x1489, 0x1496, 0x1497, 0x161c, 0x1979, 0x1ebe, 0x2ddd, 0x325e, 0x32de, 0x35b2, 0x4efc, 0x4f9e, 0x56b5
 };
