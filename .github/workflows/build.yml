@@ -38,6 +38,12 @@ jobs:
       - name: Verify generated lore is current
         run: git diff --exit-code -- src/generated/lore_data.h
 
+      - name: Build gothic hero sprite atlas
+        run: python3 tools/build_atlases.py
+
+      - name: Verify generated hero atlas is current
+        run: git diff --exit-code -- src/generated/hero_atlas.h assets/preview_hero_atlas.png
+
       - name: Configure and build PS-EXE and CD image
         shell: bash
         run: |

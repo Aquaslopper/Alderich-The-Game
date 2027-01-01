@@ -9,6 +9,7 @@
 #include "render.h"
 #include "lore.h"
 #include "world.h"
+#include "generated/hero_atlas.h"
 
 #define OT_LENGTH 2048
 #define PACKET_WORDS 32768
@@ -222,6 +223,8 @@ static char area_banner[48];
  * half of the texture and cloth the right half. */
 static const int32_t texture_vram_x[3] = { 320, 384, 448 };
 static uint16_t texture_tpage[3];
+static uint16_t hero_tpage;
+static uint16_t hero_clut;
 static uint32_t texture_words[(TEX_SIZE * TEX_SIZE) / 2];
 
 static const AldMaterial materials[4] = {
@@ -478,14 +481,26 @@ static void build_texture(int32_t kind) {
 
 static void upload_textures(void) {
     int32_t i;
+    RECT rect;
     for (i = 0; i < 3; ++i) {
-        RECT rect;
         build_texture(i);
         texture_tpage[i] = getTPage(2, 0, texture_vram_x[i], TEX_VRAM_Y);
         setRECT(&rect, texture_vram_x[i], TEX_VRAM_Y, TEX_SIZE, TEX_SIZE);
         LoadImage(&rect, texture_words);
         DrawSync(0);
     }
+
+    /* 256x256 4-bit hero atlas (64 VRAM words wide x 256 lines, tp = 0). */
+    setRECT(&rect, ALD_HERO_VRAM_X, ALD_HERO_VRAM_Y, ALD_HERO_ATLAS_W / 4, ALD_HERO_ATLAS_H);
+    LoadImage(&rect, (const uint32_t *)ald_hero_atlas);
+    DrawSync(0);
+    hero_tpage = getTPage(0, 0, ALD_HERO_VRAM_X, ALD_HERO_VRAM_Y);
+
+    /* 16-colour CLUT (16 VRAM words wide x 1 line). */
+    setRECT(&rect, ALD_HERO_CLUT_X, ALD_HERO_CLUT_Y, ALD_HERO_CLUT_COUNT, 1);
+    LoadImage(&rect, (const uint32_t *)ald_hero_clut);
+    DrawSync(0);
+    hero_clut = getClut(ALD_HERO_CLUT_X, ALD_HERO_CLUT_Y);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -2222,96 +2237,140 @@ static void draw_slash_arc(
 
 static void draw_player(const RenderView *view, const AldGame *game) {
     const AldPlayer *player = &game->player;
-    int32_t walk = game->player_moving ?
-        (isin((int32_t)((game->frame * 24) & (ALD_ANGLE_FULL - 1))) >> 3) : 0;
-    int32_t guarding = player->state == ALD_ACTOR_GUARD;
-    int32_t tumble = 0;
-    int32_t sword_yaw = 0;
-    int32_t sword_pitch = walk >> 2;
+    int32_t rel_angle = ald_angle_wrap(player->facing - game->camera_yaw);
+    int32_t dir;
+    int32_t flip_u = 0;
+    int32_t row;
+    int32_t col;
     int32_t phase = -1;
-    ActorPose pose;
-    Limb left_leg;
-    Limb right_leg;
-    Limb left_arm;
-    Limb right_arm;
-    MeshStyle iron = ST(MAT_IRON, 120, 120, 132);
-    MeshStyle iron_light = ST(MAT_IRON, 132, 132, 146);
+    int32_t half_w = 32;
+    int32_t dx = (view->axis.m[0][0] * half_w) >> 12;
+    int32_t dz = (view->axis.m[0][2] * half_w) >> 12;
+    int32_t cam_pos[3];
+    MATRIX mv;
+    SVECTOR verts[4];
+    uint32_t sxy[4];
+    int32_t sz[4];
+    int32_t depth;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t u0;
+    uint8_t u1;
+    uint8_t v0;
+    uint8_t v1;
+    POLY_FT4 *poly;
 
-    if (player->state == ALD_ACTOR_ROLL) {
-        /* A forward somersault about the torso: negative pitch tips the head
-         * toward +Z, and the body is already yawed to the roll direction. */
-        tumble = -((ALD_ROLL_DURATION - player->state_time) * 170);
+    if (rel_angle < 512 || rel_angle >= 3584) {
+        dir = ALD_HERO_DIR_NORTH;
+    } else if (rel_angle < 1536) {
+        dir = ALD_HERO_DIR_EAST;
+    } else if (rel_angle < 2560) {
+        dir = ALD_HERO_DIR_SOUTH;
+    } else {
+        dir = ALD_HERO_DIR_EAST;
+        flip_u = 1;
+    }
+
+    row = dir;
+    if (player->state == ALD_ACTOR_DEAD) {
+        row = ALD_HERO_ROW_EXTRA;
+        col = ALD_HERO_COL_DEAD;
+    } else if (player->state == ALD_ACTOR_HURT) {
+        row = ALD_HERO_ROW_EXTRA;
+        col = ALD_HERO_COL_HURT;
+    } else if (player->state == ALD_ACTOR_ROLL) {
+        row = ALD_HERO_ROW_EXTRA;
+        col = (player->state_time > (ALD_ROLL_DURATION / 2)) ?
+            ALD_HERO_COL_ROLL0 : ALD_HERO_COL_ROLL1;
     } else if (player->state == ALD_ACTOR_ATTACK) {
         phase = ald_clamp(ALD_ATTACK_DURATION - player->state_time, 0, ALD_ATTACK_DURATION);
-        sword_yaw = attack_yaw(phase);
-        sword_pitch = 260;
-    }
-
-    pose_init(&pose, &player->position, player->facing, tumble);
-    pose_measure_depth(&pose, view);
-    limb_make(&left_leg, -14, HIP_Y, 0, 0, walk);
-    limb_make(&right_leg, 14, HIP_Y, 0, 0, -walk);
-    limb_make(&left_arm, -38, SHOULDER_Y, 0, 0, guarding ? 620 : -(walk >> 2));
-    limb_make(&right_arm, 38, SHOULDER_Y, 0, sword_yaw, sword_pitch);
-
-    /* Dark tattered cloak hanging from the shoulders down the back. */
-    actor_part(view, &pose, NULL, 0, 0, -72, -20, 22, 3, 22, 3, 40,
-        ST(MAT_CLOTH, 70, 66, 74));
-    actor_part(view, &pose, NULL, 0, -14, -24, -22, 6, 3, 6, 3, 14,
-        detail_style(ST(MAT_CLOTH, 58, 54, 60)));
-    actor_part(view, &pose, NULL, 0, 8, -20, -22, 5, 3, 5, 3, 10,
-        detail_style(ST(MAT_CLOTH, 58, 54, 60)));
-
-    /* Torso: broad shoulders tapering to a narrow waist, with flared tassets. */
-    actor_part(view, &pose, NULL, 0, 0, -82, 0, 28, 16, 19, 12, 30, iron);
-    actor_part(view, &pose, NULL, 0, 0, -48, 0, 19, 12, 24, 14, 9,
-        ST(MAT_IRON, 96, 96, 108));
-
-    /* Rounded pauldrons. */
-    actor_part(view, &pose, NULL, 0, -32, -108, 0, 11, 13, 17, 16, 9, iron_light);
-    actor_part(view, &pose, NULL, 0, 32, -108, 0, 11, 13, 17, 16, 9, iron_light);
-
-    /* Great-helm: wider at the brow than the chin, with a visor slit and a
-     * swept crest ridge. */
-    actor_part(view, &pose, NULL, 0, 0, -138, 0, 15, 15, 18, 17, 17, iron_light);
-    actor_part(view, &pose, NULL, 0, 0, -136, 17, 11, 2, 11, 2, 3,
-        detail_style(ST(MAT_NONE, 20, 20, 24)));
-    actor_part(view, &pose, NULL, 0, 0, -162, -3, 2, 9, 4, 13, 9,
-        detail_style(ST(MAT_CLOTH, 150, 60, 56)));
-
-    /* Tapered greaves and the walk cycle. */
-    actor_part(view, &pose, &left_leg, 0, -14, -32, 0, 11, 12, 8, 10, 35,
-        ST(MAT_IRON, 90, 92, 104));
-    actor_part(view, &pose, &right_leg, 0, 14, -32, 0, 11, 12, 8, 10, 35,
-        ST(MAT_IRON, 90, 92, 104));
-
-    /* Left arm and the heater shield: a pointed kite, thin along Z.  On guard
-     * the shield comes up across the chest and jolts back when a blow lands. */
-    actor_part(view, &pose, &left_arm, 0, -38, -80, 0, 10, 10, 8, 8, 28,
-        ST(MAT_IRON, 110, 110, 122));
-    if (guarding) {
-        int32_t shield_z = 30 - player->state_time;
-        actor_part(view, &pose, NULL, 0, -8, -90, shield_z, 19, 3, 2, 2, 30,
-            ST(MAT_IRON, 128, 126, 138));
-        actor_part(view, &pose, NULL, 0, -8, -98, shield_z + 4, 4, 2, 4, 2, 4,
-            detail_style(ST(MAT_NONE, 130, 110, 60)));
+        if (phase < SWING_WINDUP_END) {
+            col = ALD_HERO_COL_SLASH0;
+        } else if (phase < SWING_STRIKE_END) {
+            col = ALD_HERO_COL_SLASH1;
+        } else {
+            row = ALD_HERO_ROW_EXTRA;
+            col = ALD_HERO_COL_SLASH2;
+        }
+    } else if (player->state == ALD_ACTOR_GUARD) {
+        row = ALD_HERO_ROW_EXTRA;
+        if (dir == ALD_HERO_DIR_NORTH) {
+            col = ALD_HERO_COL_GUARD_NORTH;
+        } else if (dir == ALD_HERO_DIR_SOUTH) {
+            col = ALD_HERO_COL_GUARD_SOUTH;
+        } else {
+            col = ALD_HERO_COL_GUARD_EAST;
+        }
+    } else if (game->player_moving) {
+        col = ALD_HERO_COL_WALK0 + ((player->walk_distance / ALD_STRIDE_STEP) & 3);
     } else {
-        actor_part(view, &pose, &left_arm, 0, -46, -78, 18, 16, 3, 2, 2, 26,
-            ST(MAT_IRON, 118, 116, 126));
-        actor_part(view, &pose, &left_arm, 0, -46, -86, 22, 4, 2, 4, 2, 4,
-            detail_style(ST(MAT_NONE, 130, 110, 60)));
+        col = ALD_HERO_COL_IDLE0;
     }
 
-    /* Right arm holds a longsword: the blade is laid along Z with a taper to
-     * the point, and the whole arm swings about the shoulder. */
-    actor_part(view, &pose, &right_arm, 0, 38, -80, 0, 10, 10, 8, 8, 28,
-        ST(MAT_IRON, 110, 110, 122));
-    actor_part(view, &pose, &right_arm, ALD_ANGLE_QUARTER, 48, -80, 50,
-        4, 2, 1, 1, 36, ST(MAT_IRON, 150, 150, 160));
-    actor_part(view, &pose, &right_arm, 0, 48, -80, 12, 14, 3, 14, 3, 3,
-        detail_style(ST(MAT_IRON, 96, 84, 70)));
-    actor_part(view, &pose, &right_arm, 0, 48, -80, 3, 2, 7, 2, 7, 3,
-        detail_style(ST(MAT_NONE, 40, 28, 24)));
+    view_offset(view, &player->position, cam_pos);
+    {
+        int32_t i;
+        int32_t j;
+        for (i = 0; i < 3; ++i) {
+            for (j = 0; j < 3; ++j) {
+                mv.m[i][j] = (int16_t)view->axis.m[i][j];
+            }
+            mv.t[i] = cam_pos[i];
+        }
+    }
+    gte_SetRotMatrix(&mv);
+    gte_SetTransMatrix(&mv);
+
+    /* Y-axis-aligned cylindrical billboard: 64 wide x 128 tall, feet at y=0. */
+    verts[0].vx = (int16_t)(-dx); verts[0].vy = -128; verts[0].vz = (int16_t)(-dz); verts[0].pad = 0;
+    verts[1].vx = (int16_t)(dx);  verts[1].vy = -128; verts[1].vz = (int16_t)(dz);  verts[1].pad = 0;
+    verts[2].vx = (int16_t)(-dx); verts[2].vy = 0;    verts[2].vz = (int16_t)(-dz); verts[2].pad = 0;
+    verts[3].vx = (int16_t)(dx);  verts[3].vy = 0;    verts[3].vz = (int16_t)(dz);  verts[3].pad = 0;
+
+    gte_ldv3(&verts[0], &verts[1], &verts[2]);
+    gte_rtpt();
+    gte_stsxy3(&sxy[0], &sxy[1], &sxy[2]);
+    gte_stsz3(&sz[0], &sz[1], &sz[2]);
+
+    gte_ldv0(&verts[3]);
+    gte_rtps();
+    gte_stsxy(&sxy[3]);
+    gte_stsz(&sz[3]);
+
+    if (sz[0] >= NEAR_CLIP && sz[1] >= NEAR_CLIP &&
+        sz[2] >= NEAR_CLIP && sz[3] >= NEAR_CLIP) {
+        depth = (sz[0] + sz[1] + sz[2] + sz[3]) >> 2;
+        fog_shade(depth, 255, 0, 128, 128, 128, &r, &g, &b);
+
+        poly = (POLY_FT4 *)allocate_primitive(
+            &renderer, depth_to_ot(depth), sizeof(POLY_FT4)
+        );
+        if (poly != NULL) {
+            setPolyFT4(poly);
+            setRGB0(poly, r, g, b);
+            setXY4(
+                poly,
+                (int16_t)(sxy[0] & 0xFFFF), (int16_t)(sxy[0] >> 16),
+                (int16_t)(sxy[1] & 0xFFFF), (int16_t)(sxy[1] >> 16),
+                (int16_t)(sxy[2] & 0xFFFF), (int16_t)(sxy[2] >> 16),
+                (int16_t)(sxy[3] & 0xFFFF), (int16_t)(sxy[3] >> 16)
+            );
+            u0 = (uint8_t)ALD_HERO_CELL_U(col);
+            u1 = (uint8_t)ALD_HERO_U1(col);
+            v0 = (uint8_t)ALD_HERO_CELL_V(row);
+            v1 = (uint8_t)ALD_HERO_V1(row);
+            if (flip_u) {
+                uint8_t tmp = u0;
+                u0 = u1;
+                u1 = tmp;
+            }
+            setUV4(poly, u0, v0, u1, v0, u0, v1, u1, v1);
+            poly->tpage = hero_tpage;
+            poly->clut = hero_clut;
+            ++mesh_emitted;
+        }
+    }
 
     if (phase >= 0) {
         draw_slash_arc(view, player, phase);

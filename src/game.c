@@ -526,6 +526,7 @@ static void update_player(AldGame *game, const AldInput *input) {
         if (dx != 0 || dz != 0) {
             player->position.x += dx;
             player->position.z += dz;
+            player->walk_distance += ald_length_xz(dx, dz);
             game->player_moving = 1;
             if (!game->lock_on) {
                 int32_t desired = ald_atan2(dx, dz);
@@ -533,7 +534,11 @@ static void update_player(AldGame *game, const AldInput *input) {
                     player->facing, desired, PLAYER_TURN_RATE
                 );
             }
+        } else {
+            player->walk_distance = 0;
         }
+    } else {
+        player->walk_distance = 0;
     }
     resolve_player(game, 0);
 }
