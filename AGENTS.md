@@ -20,3 +20,7 @@
 - `cmake` configures and compiles with zero errors using the PSn00bSDK toolchain.
 - `mkpsxiso` packs `iso.xml` into `alderich.bin` and `alderich.cue` cleanly.
 - No Psy-Q headers or `float` variables exist in `src/`.
+
+## Agent Sandbox Execution Rules
+- **DO NOT run `npm`, `pip install psn00bsdk`, `cmake`, or `make` inside the agent's local sandbox.** The agent environment is for code generation only and does not have the MIPS PS1 cross-compiler installed.
+- All compilation happens exclusively inside `.github/workflows/build.yml` using the PSn00bSDK Docker container.
