@@ -1359,8 +1359,80 @@ static void build_floor_grid(void) {
     }
 }
 
+/* Emits one courtyard floor tile as a single POLY_FT4 in PS1 strip (Z)
+ * order.  Corners are named by grid indices -- v00 = (i,j), v10 = (i+1,j),
+ * v01 = (i,j+1), v11 = (i+1,j+1) -- and are written to the primitive in
+ * Z-order (v00, v10, v01, v11), NOT perimeter order (v00, v10, v11, v01),
+ * which would twist the tile into a bow-tie.  UVs follow the same Z-order:
+ * (0,0), (63,0), (0,63), (63,63) -- u runs along grid i and v along grid j,
+ * all local to the 64x64 cobble page (never i*64/j*64, which would read
+ * past the page at u,v >= 64).
+ *
+ * This path is deliberately separate from emit_quad(): mesh faces arrive
+ * in perimeter order and are swapped there at emission, while floor
+ * corners go to setXY4/setUV4 in Z-order directly (swapping again would
+ * re-twist them, and the generic corner-position UVs would map u along
+ * j instead of i).  Front-face culling uses the (v00, v01, v11) triangle:
+ * the winding that faces a camera above the floor, as in the original
+ * per-tile floor quads.  The caller guarantees every corner is at or
+ * beyond NEAR_CLIP, so no saturated behind-camera coordinates reach here. */
+static int32_t emit_floor_tile(
+    const MeshStyle *style, const uint32_t *sxy, const int32_t *sz,
+    int32_t v00, int32_t v10, int32_t v01, int32_t v11, int32_t shade
+) {
+    ScreenQuad bounds;
+    POLY_FT4 *poly;
+    int32_t x00 = (int16_t)(sxy[v00] & 0xFFFF);
+    int32_t y00 = (int16_t)(sxy[v00] >> 16);
+    int32_t x10 = (int16_t)(sxy[v10] & 0xFFFF);
+    int32_t y10 = (int16_t)(sxy[v10] >> 16);
+    int32_t x01 = (int16_t)(sxy[v01] & 0xFFFF);
+    int32_t y01 = (int16_t)(sxy[v01] >> 16);
+    int32_t x11 = (int16_t)(sxy[v11] & 0xFFFF);
+    int32_t y11 = (int16_t)(sxy[v11] >> 16);
+    int32_t visible;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+
+    gte_ldsxy3(sxy[v00], sxy[v01], sxy[v11]);
+    gte_nclip();
+    gte_stopz(&visible);
+    if (visible <= 0) {
+        return 1;
+    }
+
+    /* Screen-rejection bounds only; corner order does not matter here. */
+    bounds.x[0] = x00; bounds.x[1] = x10; bounds.x[2] = x01; bounds.x[3] = x11;
+    bounds.y[0] = y00; bounds.y[1] = y10; bounds.y[2] = y01; bounds.y[3] = y11;
+    bounds.depth = (sz[v00] + sz[v10] + sz[v01] + sz[v11]) >> 2;
+    bounds.shade = shade;
+    if (outside_screen_quad(&bounds)) {
+        return 1;
+    }
+
+    fog_shade(
+        bounds.depth, shade, style->emissive,
+        style->r, style->g, style->b, &r, &g, &b
+    );
+
+    poly = (POLY_FT4 *)allocate_primitive(
+        &renderer, depth_to_ot(bounds.depth + style->bias), sizeof(POLY_FT4)
+    );
+    if (poly == NULL) {
+        return 0;
+    }
+    setPolyFT4(poly);
+    setRGB0(poly, r, g, b);
+    setXY4(poly, x00, y00, x10, y10, x01, y01, x11, y11);
+    setUV4(poly, 0, 0, 63, 0, 0, 63, 63, 63);
+    poly->tpage = texture_tpage[0];
+    poly->clut = 0;
+    ++mesh_emitted;
+    return 1;
+}
+
 static void draw_floor_grid(const RenderView *view) {
-    const AldMaterial *mat = &materials[MAT_COBBLE];
     MATRIX mv;
     int32_t i;
     int32_t j;
@@ -1372,40 +1444,25 @@ static void draw_floor_grid(const RenderView *view) {
 
     for (j = 0; j < TILE_COUNT; ++j) {
         for (i = 0; i < TILE_COUNT; ++i) {
-            int32_t a = j * FLOOR_GRID_N + i;
-            int32_t b = a + 1;
-            int32_t c = a + FLOOR_GRID_N + 1;
-            int32_t d = a + FLOOR_GRID_N;
+            int32_t v00 = j * FLOOR_GRID_N + i;
+            int32_t v10 = v00 + 1;
+            int32_t v01 = v00 + FLOOR_GRID_N;
+            int32_t v11 = v01 + 1;
             int32_t tile = j * TILE_COUNT + i;
-            const MeshStyle *style = &floor_tile_styles[tile];
-            int32_t in_front =
-                (floor_sz[a] >= NEAR_CLIP) + (floor_sz[b] >= NEAR_CLIP) +
-                (floor_sz[c] >= NEAR_CLIP) + (floor_sz[d] >= NEAR_CLIP);
 
-            if (in_front == 4) {
-                /* a,b,c,d are shared grid vertices, but UVs come from their
-                 * corner positions, so this tile samples only local
-                 * u,v in [0,63] inside the cobble page. */
-                if (!emit_projected_quad(
-                    style, 0, mat, floor_sxy, floor_sz, a, b, c, d,
-                    floor_tile_shades[tile]
-                )) {
-                    return;
-                }
-            } else if (in_front > 0) {
-                /* Rare near-plane straddle: clip this one quad on the CPU. */
-                SVECTOR local[4];
-                int32_t indices[4] = { 0, 1, 2, 3 };
-                local[0] = floor_grid_verts[a];
-                local[1] = floor_grid_verts[b];
-                local[2] = floor_grid_verts[c];
-                local[3] = floor_grid_verts[d];
-                if (!emit_clipped_face(
-                    style, 0, mat, &mv, local, indices, 4,
-                    floor_tile_shades[tile]
-                )) {
-                    return;
-                }
+            /* Skip cleanly if any corner is behind/at the near plane: its
+             * projected coordinates are saturated garbage and must never
+             * reach setXY4.  Those tiles sit below/behind the camera,
+             * off-screen. */
+            if (floor_sz[v00] < NEAR_CLIP || floor_sz[v10] < NEAR_CLIP ||
+                floor_sz[v01] < NEAR_CLIP || floor_sz[v11] < NEAR_CLIP) {
+                continue;
+            }
+            if (!emit_floor_tile(
+                &floor_tile_styles[tile], floor_sxy, floor_sz,
+                v00, v10, v01, v11, floor_tile_shades[tile]
+            )) {
+                return;
             }
         }
     }
