@@ -11,6 +11,11 @@ typedef int32_t FIXED;
 #define ONE 4096
 #define ALD_ONE ONE
 
+/* World coordinates (positions, speeds, radii) are 1.19.12 fixed point:
+ * 4096 == one world unit.  ALD_FX converts a whole number of units. */
+#define ALD_FX(units) ((int32_t)(units) * ALD_ONE)
+#define ALD_TO_UNITS(fixed) ((int32_t)(fixed) >> 12)
+
 #define ALD_ANGLE_FULL 4096
 #define ALD_ANGLE_HALF 2048
 #define ALD_ANGLE_QUARTER 1024

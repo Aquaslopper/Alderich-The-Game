@@ -1,57 +1,211 @@
 #include <string.h>
 #include <psxpad.h>
 #include "game.h"
+#include "world.h"
 
-#define ARENA_LIMIT 500
-#define PLAYER_START_Z (-180)
-#define ENEMY_START_Z 220
+/* All distances, speeds and positions below are 1.19.12 fixed point; plain
+ * numbers in ALD_FX(...) are whole world units.  Timings are frames at 60 Hz. */
 
-#define PLAYER_SPEED 3
-#define ROLL_SPEED 8
+#define PLAYER_START_Z ALD_FX(-180)
+#define ENEMY_START_Z ALD_FX(220)
+
+#define PLAYER_SPEED 14336              /* 3.5 units per frame */
+#define ROLL_SPEED ALD_FX(8)
+#define ENEMY_SPEED 5120                /* 1.25 units per frame */
+#define PLAYER_TURN_RATE 48
+#define ENEMY_TURN_RATE 24
+#define PLAYER_RADIUS ALD_FX(20)
+#define ENEMY_RADIUS ALD_FX(28)
+#define ACTOR_PUSH_LIMIT ALD_FX(10)     /* soft separation per frame */
+
 #define PLAYER_MAX_HEALTH 100
 #define PLAYER_MAX_STAMINA 100
 #define ENEMY_MAX_HEALTH 100
 
 #define ATTACK_COST 25
 #define ROLL_COST 20
-#define ATTACK_DURATION 24
-#define ROLL_DURATION 24
+#define GUARD_COST 18
+#define GUARD_DAMAGE_PERCENT 20
 #define HURT_DURATION 18
-#define ENEMY_WINDUP 36
-#define ENEMY_RECOVER 30
-#define ENEMY_RESPAWN 240
+#define STAMINA_DELAY 45
+#define GUARD_STAMINA_DELAY 60
+
+#define SWORD_DAMAGE 18
+#define COUNTER_DAMAGE 27               /* strike during the enemy's recovery */
+#define ENEMY_STRIKE_DAMAGE 12
+#define ATTACK_REACH ALD_FX(130)
+#define ENEMY_REACH ALD_FX(150)
+#define ENEMY_STRIKE_RANGE ALD_FX(105)
+#define ENEMY_AIM_LOCK_FRAMES 14        /* facing freezes this late in a windup */
+
+#define KNOCK_SWORD ALD_FX(6)
+#define KNOCK_GUARD ALD_FX(3)
+#define KNOCK_HURT ALD_FX(5)
 
 #define CAMERA_DISTANCE 380
 #define CAMERA_HEIGHT 190
 #define CAMERA_TARGET_HEIGHT 85
 #define CAMERA_PITCH_MIN (-40)
 #define CAMERA_PITCH_MAX 200
+#define CAMERA_MIN_FRACTION 1229        /* 0.3 in 1.12: never closer than this */
 
+static int32_t facing_dot(int32_t facing, int32_t dx, int32_t dz) {
+    /* dx, dz are fixed-point deltas; scaled down so the 1.12 trig product
+     * stays inside 32 bits.  Only the sign and rough size are used. */
+    return ((dx >> 8) * isin(facing) + (dz >> 8) * icos(facing)) >> 12;
+}
+
+/* Fraction (1.12) of a camera offset that keeps the eye inside +/-limit. */
+static int32_t camera_fraction(int32_t origin, int32_t offset, int32_t limit) {
+    int32_t room;
+    int32_t span = offset >> 4;
+
+    if (span > 0 && origin + offset > limit) {
+        room = (limit - origin) >> 4;
+        return room <= 0 ? 0 : (room * ALD_ONE) / span;
+    }
+    if (span < 0 && origin + offset < -limit) {
+        room = (origin + limit) >> 4;
+        return room <= 0 ? 0 : (room * ALD_ONE) / (-span);
+    }
+    return ALD_ONE;
+}
 
 static void update_camera_position(AldGame *game) {
     AldPlayer *player = &game->player;
     int32_t sine = isin(game->camera_yaw);
     int32_t cosine = icos(game->camera_yaw);
+    /* sine/cosine are 1.12 and the distance is whole units, so the product is
+     * already 1.19.12. */
+    int32_t offset_x = -sine * game->camera_distance;
+    int32_t offset_z = -cosine * game->camera_distance;
+    int32_t limit = ALD_FX(ALD_CAMERA_LIMIT);
+    int32_t fraction = ALD_ONE;
+    int32_t part;
 
-    game->camera_eye.x = player->position.x - ((sine * game->camera_distance) >> 12);
+    /* Pull the camera in along its boom instead of letting it leave the
+     * battlements (or squash it against a wall). */
+    part = camera_fraction(player->position.x, offset_x, limit);
+    if (part < fraction) {
+        fraction = part;
+    }
+    part = camera_fraction(player->position.z, offset_z, limit);
+    if (part < fraction) {
+        fraction = part;
+    }
+    if (fraction < CAMERA_MIN_FRACTION) {
+        fraction = CAMERA_MIN_FRACTION;
+    }
+
+    game->camera_eye.x = ald_clamp(
+        player->position.x + (((offset_x >> 4) * fraction) >> 8), -limit, limit
+    );
     /* World -Y is up.  The eye sits above the player, and pitch raises it
      * (more negative Y) or lowers it, never past the floor. */
-    game->camera_eye.y = player->position.y - CAMERA_HEIGHT - game->camera_pitch;
-    game->camera_eye.z = player->position.z - ((cosine * game->camera_distance) >> 12);
+    game->camera_eye.y = player->position.y -
+        ALD_FX(CAMERA_HEIGHT + game->camera_pitch);
+    game->camera_eye.z = ald_clamp(
+        player->position.z + (((offset_z >> 4) * fraction) >> 8), -limit, limit
+    );
     game->camera_target.x = player->position.x;
-    game->camera_target.y = player->position.y - CAMERA_TARGET_HEIGHT;
+    game->camera_target.y = player->position.y - ALD_FX(CAMERA_TARGET_HEIGHT);
     game->camera_target.z = player->position.z;
 }
 
 static void clamp_to_arena(AldVec3 *position) {
-    position->x = ald_clamp(position->x, -ARENA_LIMIT, ARENA_LIMIT);
+    position->x = ald_clamp(position->x, -ALD_FX(ALD_ARENA_LIMIT), ALD_FX(ALD_ARENA_LIMIT));
     position->y = 0;
-    position->z = ald_clamp(position->z, -ARENA_LIMIT, ARENA_LIMIT);
+    position->z = ald_clamp(position->z, -ALD_FX(ALD_ARENA_LIMIT), ALD_FX(ALD_ARENA_LIMIT));
 }
 
 static void set_status(AldGame *game, int32_t status, int32_t duration) {
     game->status = status;
     game->status_time = duration;
+    game->status_total = duration;
+}
+
+/* Slides a circle out of another circle.  max_push limits the correction per
+ * frame (0 = unlimited) so actors separate smoothly instead of teleporting. */
+static void push_out(
+    AldVec3 *position, int32_t cx, int32_t cz, int32_t min_distance,
+    int32_t max_push
+) {
+    int32_t dx = position->x - cx;
+    int32_t dz = position->z - cz;
+    int32_t distance = ald_length_xz(dx, dz);
+    int32_t overlap;
+
+    if (distance >= min_distance) {
+        return;
+    }
+    overlap = min_distance - distance;
+    if (max_push > 0 && overlap > max_push) {
+        overlap = max_push;
+    }
+    if (dx == 0 && dz == 0) {
+        dx = ALD_ONE;
+    }
+    ald_normalize_xz(&dx, &dz, overlap);
+    position->x += dx;
+    position->z += dz;
+}
+
+static void resolve_static(AldVec3 *position, int32_t radius) {
+    int32_t i;
+    for (i = 0; i < ALD_OBSTACLE_COUNT; ++i) {
+        push_out(
+            position, ALD_FX(ald_obstacles[i].x), ALD_FX(ald_obstacles[i].z),
+            radius + ALD_FX(ald_obstacles[i].radius), 0
+        );
+    }
+    clamp_to_arena(position);
+}
+
+static void apply_knockback(AldVec3 *position, int32_t *kx, int32_t *kz) {
+    if (*kx == 0 && *kz == 0) {
+        return;
+    }
+    position->x += *kx;
+    position->z += *kz;
+    *kx = (*kx * 3) / 4;
+    *kz = (*kz * 3) / 4;
+}
+
+static void knock_away(
+    const AldVec3 *from, const AldVec3 *target, int32_t speed,
+    int32_t *kx, int32_t *kz
+) {
+    int32_t dx = target->x - from->x;
+    int32_t dz = target->z - from->z;
+    ald_normalize_xz(&dx, &dz, speed);
+    *kx = dx;
+    *kz = dz;
+}
+
+static void resolve_player(AldGame *game, int32_t ignore_enemy) {
+    AldPlayer *player = &game->player;
+    const AldEnemy *enemy = &game->enemy;
+
+    if (!ignore_enemy && enemy->state != ALD_ACTOR_DEAD) {
+        push_out(
+            &player->position, enemy->position.x, enemy->position.z,
+            PLAYER_RADIUS + ENEMY_RADIUS, ACTOR_PUSH_LIMIT
+        );
+    }
+    resolve_static(&player->position, PLAYER_RADIUS);
+}
+
+static void resolve_enemy(AldGame *game) {
+    AldEnemy *enemy = &game->enemy;
+    const AldPlayer *player = &game->player;
+
+    if (player->state != ALD_ACTOR_DEAD && !player_is_invulnerable(game)) {
+        push_out(
+            &enemy->position, player->position.x, player->position.z,
+            PLAYER_RADIUS + ENEMY_RADIUS, ACTOR_PUSH_LIMIT
+        );
+    }
+    resolve_static(&enemy->position, ENEMY_RADIUS);
 }
 
 void game_reset(AldGame *game) {
@@ -90,7 +244,8 @@ void game_init(AldGame *game) {
 int32_t player_is_invulnerable(const AldGame *game) {
     const AldPlayer *player = &game->player;
     return player->state == ALD_ACTOR_ROLL &&
-           player->state_time > 6 && player->state_time <= 20;
+           player->state_time > ALD_ROLL_IFRAME_LAST &&
+           player->state_time <= ALD_ROLL_IFRAME_FIRST;
 }
 
 static void camera_movement(
@@ -110,57 +265,55 @@ static void camera_movement(
     }
     forward = -iy;
 
-    /* Camera forward is +Z at yaw zero; right is +X at yaw zero. */
+    /* Camera forward is +Z at yaw zero; right is +X at yaw zero.  The result
+     * is in stick units (about -128..128), not world units. */
     *dx = (cosine * ix + sine * forward) >> 12;
     *dz = (-sine * ix + cosine * forward) >> 12;
 }
 
-static int32_t fixed_step(int32_t direction, int32_t magnitude) {
-    int32_t product = direction * magnitude;
-    if (product < 0) {
-        return -((-product + 2048) >> 12);
-    }
-    return (product + 2048) >> 12;
-}
-
-static void start_roll(AldGame *game, const AldInput *input) {
+static int32_t start_roll(AldGame *game, const AldInput *input) {
     AldPlayer *player = &game->player;
     int32_t dx;
     int32_t dz;
 
     if (player->stamina < ROLL_COST) {
-        return;
+        return 0;
     }
     camera_movement(game, input, &dx, &dz);
     if (dx == 0 && dz == 0) {
+        /* No direction held: back-step away from the camera's view. */
         dx = -isin(game->camera_yaw);
         dz = -icos(game->camera_yaw);
     }
-    ald_normalize_xz(&dx, &dz, ONE);
+    ald_normalize_xz(&dx, &dz, ALD_ONE);
     if (dx == 0 && dz == 0) {
-        return;
+        return 0;
     }
 
     player->stamina -= ROLL_COST;
-    player->stamina_delay = 45;
+    player->stamina_delay = STAMINA_DELAY;
     player->state = ALD_ACTOR_ROLL;
-    player->state_time = ROLL_DURATION;
+    player->state_time = ALD_ROLL_DURATION;
     player->roll_x = dx;
     player->roll_z = dz;
     player->attack_hit = 0;
+    /* Face the roll so the somersault always tumbles along the movement. */
+    player->facing = ald_atan2(dx, dz);
     game->player_moving = 1;
+    return 1;
 }
 
-static void start_attack(AldGame *game) {
+static int32_t start_attack(AldGame *game) {
     AldPlayer *player = &game->player;
     if (player->stamina < ATTACK_COST) {
-        return;
+        return 0;
     }
     player->stamina -= ATTACK_COST;
-    player->stamina_delay = 45;
+    player->stamina_delay = STAMINA_DELAY;
     player->state = ALD_ACTOR_ATTACK;
-    player->state_time = ATTACK_DURATION;
+    player->state_time = ALD_ATTACK_DURATION;
     player->attack_hit = 0;
+    return 1;
 }
 
 static void damage_enemy(AldGame *game, int32_t amount) {
@@ -169,12 +322,14 @@ static void damage_enemy(AldGame *game, int32_t amount) {
     if (enemy->health <= 0) {
         enemy->health = 0;
         enemy->state = ALD_ACTOR_DEAD;
-        enemy->state_time = ENEMY_RESPAWN;
-        set_status(game, ALD_STATUS_HIT, 45);
+        enemy->state_time = ALD_ENEMY_RESPAWN;
+        set_status(game, ALD_STATUS_VICTORY, 120);
+        game->hitstop = ALD_HITSTOP_FRAMES * 2;
     } else {
         enemy->state = ALD_ACTOR_HURT;
         enemy->state_time = 14;
         set_status(game, ALD_STATUS_HIT, 24);
+        game->hitstop = ALD_HITSTOP_FRAMES;
     }
 }
 
@@ -183,23 +338,38 @@ static void sword_hit(AldGame *game) {
     AldEnemy *enemy = &game->enemy;
     int32_t dx = enemy->position.x - player->position.x;
     int32_t dz = enemy->position.z - player->position.z;
-    int32_t distance_squared = dx * dx + dz * dz;
-    int32_t facing_dot;
+    int32_t amount = SWORD_DAMAGE;
+    int32_t counter = enemy->state == ALD_ACTOR_RECOVER;
 
-    if (enemy->state == ALD_ACTOR_DEAD || distance_squared > 130 * 130) {
+    if (enemy->state == ALD_ACTOR_DEAD ||
+        ald_length_xz(dx, dz) > ATTACK_REACH) {
         return;
     }
-    facing_dot = (dx * isin(player->facing) + dz * icos(player->facing)) >> 12;
-    if (facing_dot <= 0) {
+    if (facing_dot(player->facing, dx, dz) <= 0) {
         return;
     }
 
     player->attack_hit = 1;
-    damage_enemy(game, 18);
+    if (counter) {
+        amount = COUNTER_DAMAGE;
+    }
+    damage_enemy(game, amount);
+    knock_away(
+        &player->position, &enemy->position, KNOCK_SWORD,
+        &enemy->knock_x, &enemy->knock_z
+    );
+    if (counter && enemy->state != ALD_ACTOR_DEAD) {
+        set_status(game, ALD_STATUS_COUNTER, 40);
+    }
 }
 
 static void damage_player(AldGame *game, int32_t amount) {
     AldPlayer *player = &game->player;
+    const AldEnemy *enemy = &game->enemy;
+    int32_t edx = enemy->position.x - player->position.x;
+    int32_t edz = enemy->position.z - player->position.z;
+    int32_t blocked = 0;
+
     if (player->state == ALD_ACTOR_DEAD) {
         return;
     }
@@ -208,28 +378,64 @@ static void damage_player(AldGame *game, int32_t amount) {
         return;
     }
 
+    if (player->state == ALD_ACTOR_GUARD &&
+        facing_dot(player->facing, edx, edz) > 0 &&
+        player->stamina >= GUARD_COST) {
+        /* Shield up and facing the blow: chip damage, stamina pays, no stagger. */
+        blocked = 1;
+        player->stamina -= GUARD_COST;
+        player->stamina_delay = GUARD_STAMINA_DELAY;
+        amount = (amount * GUARD_DAMAGE_PERCENT + 50) / 100;
+        if (amount < 1) {
+            amount = 1;
+        }
+    } else if (player->state == ALD_ACTOR_GUARD) {
+        /* Guard broken (no stamina) or struck from behind. */
+        player->stamina = 0;
+        player->stamina_delay = GUARD_STAMINA_DELAY;
+    }
+
     player->health -= amount;
     if (player->health <= 0) {
         player->health = 0;
         player->state = ALD_ACTOR_DEAD;
-        player->state_time = ENEMY_RESPAWN;
-        set_status(game, ALD_STATUS_DEAD, ENEMY_RESPAWN);
+        player->state_time = ALD_ENEMY_RESPAWN;
+        set_status(game, ALD_STATUS_DEAD, ALD_ENEMY_RESPAWN);
+    } else if (blocked) {
+        player->state_time = ALD_GUARD_RECOIL;
+        knock_away(
+            &enemy->position, &player->position, KNOCK_GUARD,
+            &player->knock_x, &player->knock_z
+        );
+        set_status(game, ALD_STATUS_GUARD, 30);
     } else {
         player->state = ALD_ACTOR_HURT;
         player->state_time = HURT_DURATION;
-        set_status(game, ALD_STATUS_COUNTER, 30);
+        knock_away(
+            &enemy->position, &player->position, KNOCK_HURT,
+            &player->knock_x, &player->knock_z
+        );
+        set_status(game, ALD_STATUS_HIT, 30);
     }
 }
 
 static void update_player(AldGame *game, const AldInput *input) {
     AldPlayer *player = &game->player;
+    int32_t guard_held;
+    int32_t dx;
+    int32_t dz;
 
     if (player->stamina_delay > 0) {
         --player->stamina_delay;
-    } else if (player->stamina < player->max_stamina) {
+    } else if (player->stamina < player->max_stamina &&
+               player->state != ALD_ACTOR_GUARD) {
         ++player->stamina;
     }
     game->player_moving = 0;
+
+    apply_knockback(&player->position, &player->knock_x, &player->knock_z);
+    /* Knockback can carry the actor anywhere, including while dead or staggered. */
+    resolve_static(&player->position, PLAYER_RADIUS);
 
     if (player->state == ALD_ACTOR_DEAD) {
         if (player->state_time > 0) {
@@ -242,9 +448,10 @@ static void update_player(AldGame *game, const AldInput *input) {
     }
 
     if (player->state == ALD_ACTOR_ROLL) {
-        player->position.x += fixed_step(player->roll_x, ROLL_SPEED);
-        player->position.z += fixed_step(player->roll_z, ROLL_SPEED);
-        clamp_to_arena(&player->position);
+        player->position.x += ald_mul(player->roll_x, ROLL_SPEED);
+        player->position.z += ald_mul(player->roll_z, ROLL_SPEED);
+        /* Rolling through the foe is allowed while invulnerable. */
+        resolve_player(game, player_is_invulnerable(game));
         game->player_moving = 1;
         if (player->state_time > 0) {
             --player->state_time;
@@ -256,7 +463,7 @@ static void update_player(AldGame *game, const AldInput *input) {
     }
 
     if (player->state == ALD_ACTOR_ATTACK) {
-        if (player->state_time == 18 && !player->attack_hit) {
+        if (player->state_time == ALD_ATTACK_HIT_FRAME && !player->attack_hit) {
             sword_hit(game);
         }
         if (player->state_time > 0) {
@@ -265,6 +472,7 @@ static void update_player(AldGame *game, const AldInput *input) {
         if (player->state_time == 0) {
             player->state = ALD_ACTOR_IDLE;
         }
+        resolve_player(game, 0);
         return;
     }
 
@@ -275,34 +483,59 @@ static void update_player(AldGame *game, const AldInput *input) {
         if (player->state_time == 0) {
             player->state = ALD_ACTOR_IDLE;
         }
+        resolve_player(game, 0);
         return;
     }
 
-    if (input->pressed & (PAD_CIRCLE | PAD_CROSS)) {
-        start_roll(game, input);
+    /* Free control (idle or guarding). */
+    if ((input->pressed & (PAD_CIRCLE | PAD_CROSS)) && start_roll(game, input)) {
         return;
     }
-    if (input->pressed & PAD_SQUARE) {
-        start_attack(game);
+    if ((input->pressed & PAD_SQUARE) && start_attack(game)) {
         return;
     }
 
-    {
-        int32_t dx;
-        int32_t dz;
-        camera_movement(game, input, &dx, &dz);
+    /* L2 always guards.  L1 guards too, unless a D-pad direction is held: then
+     * it is the camera-orbit modifier instead. */
+    guard_held = (input->held & PAD_L2) ||
+        ((input->held & PAD_L1) &&
+         !(input->held & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT)));
+    if (guard_held) {
+        if (player->state != ALD_ACTOR_GUARD) {
+            player->state = ALD_ACTOR_GUARD;
+            player->state_time = 0;
+        } else if (player->state_time > 0) {
+            --player->state_time;       /* block-recoil animation timer */
+        }
+    } else {
+        player->state = ALD_ACTOR_IDLE;
+    }
+
+    camera_movement(game, input, &dx, &dz);
+    if (dx != 0 || dz != 0) {
+        int32_t strength = ald_length_xz(dx, dz);
+        int32_t speed;
+        if (strength > 128) {
+            strength = 128;
+        }
+        speed = (PLAYER_SPEED * strength) >> 7;
+        if (player->state == ALD_ACTOR_GUARD) {
+            speed >>= 1;
+        }
+        ald_normalize_xz(&dx, &dz, speed);
         if (dx != 0 || dz != 0) {
-            ald_normalize_xz(&dx, &dz, PLAYER_SPEED);
             player->position.x += dx;
             player->position.z += dz;
-            clamp_to_arena(&player->position);
             game->player_moving = 1;
             if (!game->lock_on) {
                 int32_t desired = ald_atan2(dx, dz);
-                player->facing = ald_angle_approach(player->facing, desired, 36);
+                player->facing = ald_angle_approach(
+                    player->facing, desired, PLAYER_TURN_RATE
+                );
             }
         }
     }
+    resolve_player(game, 0);
 }
 
 static void update_enemy(AldGame *game) {
@@ -310,14 +543,21 @@ static void update_enemy(AldGame *game) {
     AldPlayer *player = &game->player;
     int32_t dx = player->position.x - enemy->position.x;
     int32_t dz = player->position.z - enemy->position.z;
-    int32_t distance = ald_distance_xz(&player->position, &enemy->position);
+    int32_t distance = ald_length_xz(dx, dz);
     int32_t desired = ald_atan2(dx, dz);
+    int32_t aim_locked = enemy->state == ALD_ACTOR_WINDUP &&
+                         enemy->state_time <= ENEMY_AIM_LOCK_FRAMES;
+
+    apply_knockback(&enemy->position, &enemy->knock_x, &enemy->knock_z);
+    resolve_enemy(game);
 
     if (enemy->cooldown > 0) {
         --enemy->cooldown;
     }
-    if (enemy->state != ALD_ACTOR_DEAD) {
-        enemy->facing = ald_angle_approach(enemy->facing, desired, 24);
+    /* The swing commits to a direction at the end of the windup, so stepping
+     * aside or rolling behind the foe makes it miss. */
+    if (enemy->state != ALD_ACTOR_DEAD && !aim_locked) {
+        enemy->facing = ald_angle_approach(enemy->facing, desired, ENEMY_TURN_RATE);
     }
 
     if (enemy->state == ALD_ACTOR_DEAD) {
@@ -328,6 +568,8 @@ static void update_enemy(AldGame *game) {
             enemy->position.x = 0;
             enemy->position.y = 0;
             enemy->position.z = ENEMY_START_Z;
+            enemy->knock_x = 0;
+            enemy->knock_z = 0;
             enemy->health = enemy->max_health;
             enemy->state = ALD_ACTOR_IDLE;
             enemy->cooldown = 60;
@@ -354,14 +596,18 @@ static void update_enemy(AldGame *game) {
             --enemy->state_time;
         }
         if (enemy->state_time == 0) {
-            if (distance <= 150) {
-                damage_player(game, 12);
-            } else {
-                set_status(game, ALD_STATUS_NONE, 0);
+            /* The blow only lands on a target in front of the swing. */
+            if (distance <= ENEMY_REACH &&
+                facing_dot(enemy->facing, dx, dz) > 0) {
+                damage_player(game, ENEMY_STRIKE_DAMAGE);
             }
             enemy->state = ALD_ACTOR_RECOVER;
-            enemy->state_time = ENEMY_RECOVER;
+            enemy->state_time = ALD_ENEMY_RECOVER;
             enemy->cooldown = 90;
+            if (game->status != ALD_STATUS_DEAD) {
+                /* Open for a counter-strike while the foe recovers. */
+                set_status(game, ALD_STATUS_COUNTER, ALD_ENEMY_RECOVER);
+            }
         }
         return;
     }
@@ -376,15 +622,14 @@ static void update_enemy(AldGame *game) {
         return;
     }
 
-    if (distance > 105) {
-        ald_normalize_xz(&dx, &dz, 1);
+    if (distance > ENEMY_STRIKE_RANGE) {
+        ald_normalize_xz(&dx, &dz, ENEMY_SPEED);
         enemy->position.x += dx;
         enemy->position.z += dz;
-        clamp_to_arena(&enemy->position);
-    } else if (distance <= 135 && enemy->cooldown == 0) {
+        resolve_enemy(game);
+    } else if (enemy->cooldown == 0) {
         enemy->state = ALD_ACTOR_WINDUP;
-        enemy->state_time = ENEMY_WINDUP;
-        set_status(game, ALD_STATUS_COUNTER, ENEMY_WINDUP);
+        enemy->state_time = ALD_ENEMY_WINDUP;
     }
 }
 
@@ -399,7 +644,9 @@ static void update_camera_input(AldGame *game, const AldInput *input) {
         );
     }
 
-    /* Digital-pad orbit: hold L1 and use the direction buttons. */
+    /* Digital-pad orbit: hold L1 and use the direction buttons.  input.c keeps
+     * the D-pad out of the movement vector while L1 is held, so the character
+     * stands still while the camera turns. */
     if (input->held & PAD_L1) {
         if (input->held & PAD_LEFT) {
             game->camera_yaw = ald_angle_wrap(game->camera_yaw - 20);
@@ -426,7 +673,12 @@ static void update_soft_lock(AldGame *game, const AldInput *input) {
             game->enemy.position.z - game->player.position.z
         );
         game->camera_yaw = ald_angle_approach(game->camera_yaw, desired, 18);
-        game->player.facing = ald_angle_approach(game->player.facing, desired, 30);
+        /* A roll keeps the heading it was launched with. */
+        if (game->player.state != ALD_ACTOR_ROLL) {
+            game->player.facing = ald_angle_approach(
+                game->player.facing, desired, 30
+            );
+        }
         game->lock_on = 1;
     } else {
         game->lock_on = 0;
@@ -434,10 +686,24 @@ static void update_soft_lock(AldGame *game, const AldInput *input) {
 }
 
 void game_update(AldGame *game, const AldInput *input) {
+    AldInput frame_input;
+
     if (input->pressed & PAD_START) {
         game_reset(game);
         return;
     }
+
+    /* Hit-stop: a few frozen frames sell the impact.  Presses made meanwhile
+     * are buffered so a dodge tapped during the freeze is not lost. */
+    if (game->hitstop > 0) {
+        --game->hitstop;
+        game->buffered_pressed |= input->pressed;
+        update_camera_position(game);
+        return;
+    }
+    frame_input = *input;
+    frame_input.pressed |= game->buffered_pressed;
+    game->buffered_pressed = 0;
 
     ++game->frame;
     if (game->status_time > 0) {
@@ -446,9 +712,9 @@ void game_update(AldGame *game, const AldInput *input) {
         game->status = ALD_STATUS_NONE;
     }
 
-    update_camera_input(game, input);
-    update_soft_lock(game, input);
-    update_player(game, input);
+    update_camera_input(game, &frame_input);
+    update_soft_lock(game, &frame_input);
+    update_player(game, &frame_input);
     update_enemy(game);
     update_camera_position(game);
 }
