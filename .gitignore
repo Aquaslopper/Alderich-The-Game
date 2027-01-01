@@ -4,3 +4,5 @@ __pycache__/
 /alderich.exe
 /alderich.bin
 /alderich.cue
+# Un-normalised AI master sheets (2048px); only assets/atlases/*_atlas.png is committed.
+assets/atlases/raw_*.png
