@@ -21,6 +21,12 @@
 #define ENEMY_RECOVER 30
 #define ENEMY_RESPAWN 240
 
+#define CAMERA_DISTANCE 380
+#define CAMERA_HEIGHT 190
+#define CAMERA_TARGET_HEIGHT 85
+#define CAMERA_PITCH_MIN (-40)
+#define CAMERA_PITCH_MAX 200
+
 
 static void update_camera_position(AldGame *game) {
     AldPlayer *player = &game->player;
@@ -28,10 +34,12 @@ static void update_camera_position(AldGame *game) {
     int32_t cosine = icos(game->camera_yaw);
 
     game->camera_eye.x = player->position.x - ((sine * game->camera_distance) >> 12);
-    game->camera_eye.y = player->position.y - 170 - game->camera_pitch;
+    /* World -Y is up.  The eye sits above the player, and pitch raises it
+     * (more negative Y) or lowers it, never past the floor. */
+    game->camera_eye.y = player->position.y - CAMERA_HEIGHT - game->camera_pitch;
     game->camera_eye.z = player->position.z - ((cosine * game->camera_distance) >> 12);
     game->camera_target.x = player->position.x;
-    game->camera_target.y = player->position.y - 70;
+    game->camera_target.y = player->position.y - CAMERA_TARGET_HEIGHT;
     game->camera_target.z = player->position.z;
 }
 
@@ -70,7 +78,7 @@ void game_reset(AldGame *game) {
 
     game->camera_yaw = 0;
     game->camera_pitch = 0;
-    game->camera_distance = 330;
+    game->camera_distance = CAMERA_DISTANCE;
     game->status = ALD_STATUS_NONE;
     update_camera_position(game);
 }
@@ -386,7 +394,8 @@ static void update_camera_input(AldGame *game, const AldInput *input) {
     }
     if (ald_abs(input->look_y) > 18) {
         game->camera_pitch = ald_clamp(
-            game->camera_pitch + (input->look_y >> 3), -60, 260
+            game->camera_pitch + (input->look_y >> 3),
+            CAMERA_PITCH_MIN, CAMERA_PITCH_MAX
         );
     }
 
@@ -398,9 +407,13 @@ static void update_camera_input(AldGame *game, const AldInput *input) {
             game->camera_yaw = ald_angle_wrap(game->camera_yaw + 20);
         }
         if (input->held & PAD_UP) {
-            game->camera_pitch = ald_clamp(game->camera_pitch + 6, -60, 260);
+            game->camera_pitch = ald_clamp(
+                game->camera_pitch + 6, CAMERA_PITCH_MIN, CAMERA_PITCH_MAX
+            );
         } else if (input->held & PAD_DOWN) {
-            game->camera_pitch = ald_clamp(game->camera_pitch - 6, -60, 260);
+            game->camera_pitch = ald_clamp(
+                game->camera_pitch - 6, CAMERA_PITCH_MIN, CAMERA_PITCH_MAX
+            );
         }
     }
 }
