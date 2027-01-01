@@ -2626,23 +2626,32 @@ static void render_profiler_hud(RenderContext *context) {
     draw_text(context, x + 2, 13, HUD_TEXT_SLOT, prim_line);
 }
 
-/* One gothic frame piece from the ui atlas, drawn over the HUD bars.  The
- * atlas cell is stretched to the requested rectangle (nearest sampling). */
-static void draw_ui_piece(int32_t x, int32_t y, int32_t w, int32_t h, int32_t u, int32_t v) {
+/* One HUD piece from the ui atlas, sampled through an authored artwork rect
+ * (ALD_UI_*_U/_V/_W/_H) instead of the whole padded 128x64 cell: the cell is
+ * mostly empty padding, so stretching all of it into a small quad left the
+ * gothic artwork a few texels wide.  `mirror` flips the piece horizontally. */
+static void draw_ui_art(
+    int32_t x, int32_t y, int32_t w, int32_t h,
+    int32_t u, int32_t v, int32_t uw, int32_t vh, int32_t mirror
+) {
     POLY_FT4 *poly = (POLY_FT4 *)allocate_primitive(
         &renderer, HUD_TEXT_SLOT, sizeof(POLY_FT4)
     );
+    int32_t u0 = u;
+    int32_t u1 = u + uw - 1;
+    int32_t v0 = v;
+    int32_t v1 = v + vh - 1;
     if (poly == NULL) {
         return;
     }
     setPolyFT4(poly);
     setRGB0(poly, 128, 128, 128);
     setXY4(poly, x, y, x + w - 1, y, x, y + h - 1, x + w - 1, y + h - 1);
-    setUV4(
-        poly,
-        u, v, u + ALD_UI_CELL_W - 1, v,
-        u, v + ALD_UI_CELL_H - 1, u + ALD_UI_CELL_W - 1, v + ALD_UI_CELL_H - 1
-    );
+    if (mirror) {
+        setUV4(poly, u1, v0, u0, v0, u1, v1, u0, v1);
+    } else {
+        setUV4(poly, u0, v0, u1, v0, u0, v1, u1, v1);
+    }
     poly->tpage = ui_tpage;
     poly->clut = ui_clut;
 }
@@ -2653,15 +2662,18 @@ static void render_hud(const RenderView *view, const AldGame *game) {
     const AldEnemy *enemy = &game->enemy;
     int32_t in_combat;
 
-    /* Souls-style vitals, top-left: HP (red) over stamina (green). */
-    draw_bar(context, 8, 8, 112, 5,
+    /* Souls-style vitals, top-left: HP (red) over stamina (green), capped by
+     * the two twin-tower seals at their authored 29x38 aspect (14x18). */
+    draw_bar(context, 16, 7, 118, 7,
         player->health, player->max_health, 190, 28, 28);
-    draw_bar(context, 8, 15, 112, 3,
+    draw_bar(context, 16, 16, 118, 4,
         player->stamina, player->max_stamina, 80, 180, 70);
-    draw_ui_piece(0, 4, 16, 16, ALD_UI_CELL_U(ALD_UI_COL_LEFT_CAP),
-        ALD_UI_CELL_V(0));
-    draw_ui_piece(120, 4, 16, 16, ALD_UI_CELL_U(ALD_UI_COL_RIGHT_CAP),
-        ALD_UI_CELL_V(0));
+    draw_ui_art(0, 3, 16, 21,
+        ALD_UI_CAP_SEAL_LEFT_U, ALD_UI_CAP_SEAL_LEFT_V,
+        ALD_UI_CAP_SEAL_LEFT_W, ALD_UI_CAP_SEAL_LEFT_H, 0);
+    draw_ui_art(135, 3, 16, 21,
+        ALD_UI_CAP_SEAL_RIGHT_U, ALD_UI_CAP_SEAL_RIGHT_V,
+        ALD_UI_CAP_SEAL_RIGHT_W, ALD_UI_CAP_SEAL_RIGHT_H, 0);
 
     /* Foe health, bottom-centre, only while locked on or in combat. */
     in_combat = game->lock_on ||
@@ -2671,14 +2683,13 @@ static void render_hud(const RenderView *view, const AldGame *game) {
         player->state == ALD_ACTOR_ATTACK;
     if (in_combat && enemy->state != ALD_ACTOR_DEAD &&
         player->state != ALD_ACTOR_DEAD) {
-        draw_text(context, text_center_x(monster_label), 200, HUD_TEXT_SLOT,
+        draw_text(context, text_center_x(monster_label), 184, HUD_TEXT_SLOT,
             monster_label);
-        draw_ui_piece(72, 206, 176, 16, ALD_UI_CELL_U(ALD_UI_CELL_BOSS_COL),
-            ALD_UI_CELL_V(ALD_UI_CELL_BOSS_ROW));
-        draw_bar(context, 80, 210, 160, 4,
+        draw_bar(context, 78, 196, 164, 7,
             enemy->health, enemy->max_health, 170, 40, 40);
-        draw_ui_piece(72, 222, 176, 8, ALD_UI_CELL_U(ALD_UI_CELL_DIVIDER_COL),
-            ALD_UI_CELL_V(ALD_UI_CELL_DIVIDER_ROW));
+        draw_ui_art(102, 207, 116, 28,
+            ALD_UI_FLOURISH_U, ALD_UI_FLOURISH_V,
+            ALD_UI_FLOURISH_W, ALD_UI_FLOURISH_H, 0);
     }
 
     /* Area banner: fully visible for two seconds, then dithered out over the
