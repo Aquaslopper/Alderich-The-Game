@@ -38,7 +38,7 @@
 ## 3. Step-by-Step Milestone Checklist (Execute One Step Per PR)
 
 ### Phase 1: Polish Core 2.5D Art & Movement (Current Foundation)
-- [ ] **Step 1.1 — Sharp `64×128` Sprites, Magenta Cleanup & Walk/Roll Polish:**
+- [done] **Step 1.1 — Sharp `64×128` Sprites, Magenta Cleanup & Walk/Roll Polish:**
   - Upgrade `tools/build_atlases.py` to output `64×128` Hero frames (across 2 VRAM pages) and `80×128` Enemy frames with strict pink-fringe removal and aspect-ratio foot alignment.
   - Set `STRIDE_STEP` to `ALD_FX(40)` (keeping `PLAYER_SPEED = 9216`) and add 2D screen-corner billboard rotation during `ALD_ACTOR_ROLL`.
 
