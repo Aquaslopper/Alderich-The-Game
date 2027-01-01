@@ -9,12 +9,27 @@ jobs:
   build:
     name: PSn00bSDK NTSC build
     runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/lameguy64/psn00bsdk:latest
-      options: --user root
     steps:
       - name: Check out Alderich
         uses: actions/checkout@v4
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build unzip python3
+
+      - name: Download official PSn00bSDK Linux release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo Lameguy64/PSn00bSDK \
+            --pattern '*Linux*.zip' --dir /tmp
+
+      - name: Extract PSn00bSDK
+        run: |
+          sudo mkdir -p /opt/psn00bsdk
+          sudo unzip -q -o /tmp/*Linux*.zip -d /opt/psn00bsdk
+          echo "/opt/psn00bsdk/bin" >> "$GITHUB_PATH"
 
       - name: Compile the sample lore
         run: python3 tools/json_to_c.py --data-dir data --output src/generated/lore_data.h
@@ -23,24 +38,20 @@ jobs:
         run: git diff --exit-code -- src/generated/lore_data.h
 
       - name: Configure and build PS-EXE and CD image
-        shell: sh
+        shell: bash
         run: |
-          set -eux
-          # Official images use /opt/psn00bsdk; retain an existing setting and
-          # support the other standard installation prefix as a fallback.
-          if [ -z "${PSN00BSDK_LIBS:-}" ]; then
-            for prefix in /opt/psn00bsdk /usr/local /usr/local/psn00bsdk; do
-              if [ -f "$prefix/lib/libpsn00b/cmake/sdk.cmake" ]; then
-                export PSN00BSDK_LIBS="$prefix/lib/libpsn00b"
-                break
-              fi
-            done
-          fi
-          : "${PSN00BSDK_LIBS:?PSn00bSDK libraries were not found}"
-          export PATH="/opt/psn00bsdk/bin:/usr/local/bin:$PATH"
+          set -euxo pipefail
+          SDK_CMAKE="$(find /opt/psn00bsdk -path '*/lib/libpsn00b/cmake/sdk.cmake' -print -quit)"
+          test -n "$SDK_CMAKE"
+          PSN00BSDK_ROOT="${SDK_CMAKE%/lib/libpsn00b/cmake/sdk.cmake}"
+          export PSN00BSDK_LIBS="$PSN00BSDK_ROOT/lib/libpsn00b"
+          export PATH="$PSN00BSDK_ROOT/bin:$PATH"
+          echo "$PSN00BSDK_ROOT/bin" >> "$GITHUB_PATH"
           command -v cmake
+          command -v ninja
           command -v mkpsxiso
-          cmake -S . -B build \
+          command -v mipsel-none-elf-gcc
+          cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$PSN00BSDK_LIBS/cmake/sdk.cmake"
           cmake --build build --parallel 2
