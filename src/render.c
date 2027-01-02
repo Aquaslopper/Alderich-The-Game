@@ -2551,20 +2551,20 @@ static int32_t project_point(
  * only steer the hue slightly.  All styles draw with BIAS_FLOOR so actors
  * always sit on top. */
 static const uint8_t ow_biome_tint[ALD_OW_BIOME_ASH_BONE + 1][3] = {
-    { 128, 128, 128 },   /* GRASS */
-    { 122, 138, 120 },   /* FOREST */
-    { 112, 130, 164 },   /* WATER_DEEP */
-    { 126, 142, 172 },   /* WATER_SHALLOW */
-    { 142, 154, 172 },   /* WATER_FOAM */
-    { 136, 130, 114 },   /* SHORE */
-    { 138, 130, 116 },   /* ROAD */
-    { 132, 124, 110 },   /* ROAD_WORN */
-    { 124, 134, 106 },   /* ROAD_MOSS */
-    { 120, 128, 102 },   /* ROAD_MOSS_WORN */
-    { 126, 122, 118 },   /* ROCK */
-    { 148, 146, 140 },   /* ROCK_SNOW */
-    { 124, 121, 117 },   /* ASH */
-    { 136, 133, 124 }    /* ASH_BONE */
+    { 238, 248, 232 },   /* GRASS */
+    { 214, 232, 210 },   /* FOREST */
+    { 206, 224, 248 },   /* WATER_DEEP */
+    { 224, 238, 255 },   /* WATER_SHALLOW */
+    { 240, 248, 255 },   /* WATER_FOAM */
+    { 240, 232, 214 },   /* SHORE */
+    { 240, 232, 218 },   /* ROAD */
+    { 226, 218, 204 },   /* ROAD_WORN */
+    { 218, 230, 202 },   /* ROAD_MOSS */
+    { 210, 220, 196 },   /* ROAD_MOSS_WORN */
+    { 226, 222, 216 },   /* ROCK */
+    { 250, 248, 244 },   /* ROCK_SNOW */
+    { 222, 218, 212 },   /* ASH */
+    { 238, 234, 224 }    /* ASH_BONE */
 };
 
 /* Builds the world-unit SVECTOR heightmap from the baked tables and the
@@ -2733,14 +2733,11 @@ static void draw_overworld_chunk(
 }
 
 /* Canonical settlement/ruin icons standing on their atlas coordinates. */
-static void draw_overworld_markers(
-    const RenderView *view, const AldGame *game
-) {
+static void draw_overworld_markers(const RenderView *view) {
     RenderContext *context = &renderer;
     const AldOverworldMarker *markers = overworld_markers();
     int32_t i;
 
-    (void)game;
     for (i = 0; i < ALD_OW_MARKER_COUNT; ++i) {
         const AldOverworldMarker *marker = &markers[i];
         AldVec3 base;
@@ -2799,7 +2796,7 @@ static void draw_overworld(const RenderView *view, const AldGame *game) {
             draw_overworld_chunk(view, game, chunk_x, chunk_y);
         }
     }
-    draw_overworld_markers(view, game);
+    draw_overworld_markers(view);
 }
 
 /* Floating combat cue that drifts up from whoever it concerns. */
@@ -2946,15 +2943,40 @@ static void draw_ui_art(
 /* Overworld HUD                                                            */
 /* ------------------------------------------------------------------------ */
 
+/* Allocates a HUD primitive in slot 0, which draws last (on top of the slot 1
+ * map fill).  allocate_primitive() clamps 0 -> 1, so map icons and the player
+ * marker must bypass that clamp or the biome rows would paint over them. */
+static void *allocate_overlay_primitive(RenderContext *context, size_t size) {
+    void *primitive = allocate_packet(context, size);
+    if (primitive != NULL) {
+        addPrim(context->buffers[context->active].ot + HUD_TEXT_SLOT, primitive);
+        ++profiler_prim_count;
+    }
+    return primitive;
+}
+
+static void draw_overlay_tile(
+    RenderContext *context, int32_t x, int32_t y, int32_t w, int32_t h,
+    int32_t r, int32_t g, int32_t b
+) {
+    TILE *tile = (TILE *)allocate_overlay_primitive(context, sizeof(TILE));
+    if (tile == NULL) {
+        return;
+    }
+    setTile(tile);
+    setXY0(tile, x, y);
+    setWH(tile, w, h);
+    setRGB0(tile, r, g, b);
+}
+
 /* Axis-aligned icon quad from the overworld icons atlas; used by the map
- * overlay only.  allocate_primitive clamps slot 0 to 1, which still draws
- * above the panel tiles in slot 2 and below the debug font in slot 0. */
+ * overlay only. */
 static void draw_icon(
     int32_t x, int32_t y, int32_t w, int32_t h, int32_t icon
 ) {
     RenderContext *context = &renderer;
-    POLY_FT4 *polygon = (POLY_FT4 *)allocate_primitive(
-        context, HUD_TEXT_SLOT, sizeof(POLY_FT4)
+    POLY_FT4 *polygon = (POLY_FT4 *)allocate_overlay_primitive(
+        context, sizeof(POLY_FT4)
     );
     int32_t u0 = ALD_OVERWORLD_ICONS_CELL_U(icon);
     int32_t v0 = ALD_OVERWORLD_ICONS_CELL_V(ALD_OVERWORLD_ICONS_ROW_ICON);
@@ -2972,9 +2994,21 @@ static void draw_icon(
     polygon->clut = icons_clut;
 }
 
-static void format_two_digits(char *out, int32_t value) {
-    out[0] = (char)('0' + (value / 10) % 10);
-    out[1] = (char)('0' + value % 10);
+/* Atlas percentages are 0..100; 100 would print as "00" through a 2-digit
+ * formatter, so emit three digits only for the far map edge. */
+static char *format_atlas_coord(char *out, int32_t value) {
+    if (value >= 100) {
+        *out++ = '1';
+        *out++ = '0';
+        *out++ = '0';
+    } else {
+        if (value < 0) {
+            value = 0;
+        }
+        *out++ = (char)('0' + value / 10);
+        *out++ = (char)('0' + value % 10);
+    }
+    return out;
 }
 
 /* Region names arrive in mixed case from the canonical data; the debug font
@@ -3017,11 +3051,9 @@ static void render_overworld_compass(const AldGame *game) {
         *cursor++ = *dir++;
     }
     *cursor++ = ' ';
-    format_two_digits(cursor, atlas_x);
-    cursor += 2;
+    cursor = format_atlas_coord(cursor, atlas_x);
     *cursor++ = ',';
-    format_two_digits(cursor, atlas_y);
-    cursor += 2;
+    cursor = format_atlas_coord(cursor, atlas_y);
     *cursor = '\0';
     draw_text(context, ALD_SCREEN_W - text_width(line) - 6, 6,
         HUD_TEXT_SLOT, line);
@@ -3119,10 +3151,10 @@ static void render_map_overlay(const AldGame *game) {
     {
         int32_t px = map_x + (atlas_x * map_px) / 100;
         int32_t py = map_y + (atlas_y * map_px) / 100;
-        draw_tile(context, px - 3, py - 3, 7, 7, HUD_TEXT_SLOT, 26, 24, 18);
-        draw_tile(context, px - 2, py - 2, 5, 5, HUD_TEXT_SLOT, 226, 178, 60);
+        draw_overlay_tile(context, px - 3, py - 3, 7, 7, 26, 24, 18);
+        draw_overlay_tile(context, px - 2, py - 2, 5, 5, 226, 178, 60);
         if ((game->frame >> 3) & 1) {
-            draw_tile(context, px - 1, py - 1, 3, 3, HUD_TEXT_SLOT,
+            draw_overlay_tile(context, px - 1, py - 1, 3, 3,
                 255, 240, 190);
         }
     }
@@ -3131,13 +3163,11 @@ static void render_map_overlay(const AldGame *game) {
         char *cursor = line;
         *cursor++ = 'X';
         *cursor++ = ':';
-        format_two_digits(cursor, atlas_x);
-        cursor += 2;
+        cursor = format_atlas_coord(cursor, atlas_x);
         *cursor++ = ' ';
         *cursor++ = 'Y';
         *cursor++ = ':';
-        format_two_digits(cursor, atlas_y);
-        cursor += 2;
+        cursor = format_atlas_coord(cursor, atlas_y);
         *cursor = '\0';
     }
     draw_text(context, text_center_x(line), 174, HUD_TEXT_SLOT, line);
@@ -3162,11 +3192,9 @@ static void render_map_overlay(const AldGame *game) {
         HUD_TEXT_SLOT, "START: CLOSE MAP");
 }
 
-static void render_overworld_hud(const RenderView *view, const AldGame *game) {
+static void render_overworld_hud(const AldGame *game) {
     RenderContext *context = &renderer;
     int32_t banner_show = 0;
-
-    (void)view;
 
     /* Souls-style vitals, same layout as the courtyard. */
     draw_bar(context, 16, 7, 118, 7,
@@ -3202,7 +3230,7 @@ static void render_overworld_hud(const RenderView *view, const AldGame *game) {
 
 static void render_hud(const RenderView *view, const AldGame *game) {
     if (game->zone == ALD_ZONE_OVERWORLD) {
-        render_overworld_hud(view, game);
+        render_overworld_hud(game);
         return;
     }
 

@@ -54,8 +54,11 @@
 #define ALD_OW_CHUNK_TILES 8
 #define ALD_OW_CHUNK_N (ALD_OW_TILE_N / ALD_OW_CHUNK_TILES)   /* 4 */
 
-/* Road network: half-width of a cobblestone tile-paint in world units. */
-#define ALD_OW_ROAD_HALF 28
+/* Road network: half-width of a cobblestone tile-paint in world units.  With
+ * 50-unit tiles, a line crossing the grid can miss the nearest tile centre by
+ * up to ~35 units (half a cell diagonal), so 40 keeps roads continuous
+ * instead of breaking them into disconnected dots. */
+#define ALD_OW_ROAD_HALF 40
 
 /* How far the eye may travel before the camera boom is pulled in. */
 #define ALD_OW_CAMERA_LIMIT (ALD_OW_HALF - 6)

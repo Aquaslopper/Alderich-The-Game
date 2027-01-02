@@ -288,18 +288,19 @@ def tile_shore(c: Canvas, seed: int) -> None:
 
 
 def tile_road(c: Canvas, seed: int, moss: bool = False, worn: bool = False) -> None:
+    """Interlocking 16x8 flagstones with 1px mortar, seamless at cell edges."""
     c.rect(0, 0, CELL - 1, CELL - 1, ROAD_D)
     for row in range(CELL // 8):
+        y = row * 8
         offset = 4 if row & 1 else 0
-        for col in range(-1, 2):
+        for col in range(-1, CELL // 16 + 2):
             x = col * 16 + offset
-            y = row * 8
-            tone = ROAD if _hash(x, y, seed) & 1 else ROAD_D
-            if worn and _hash(x, y, seed + 5) & 3:
+            tone = ROAD if (_hash(col + 8, row, seed) & 3) else ROAD_D
+            if not worn and (_hash(col + 8, row, seed + 3) & 7) == 0:
+                tone = BONE
+            if worn and (_hash(col + 8, row, seed + 5) & 1):
                 tone = ROAD_D
-            c.rect(x + 1, y + 1, x + 7, y + 7, tone)
-            c.set(x + 1, y + 7, ROAD_D)
-            c.set(x + 7, y + 1, ROAD_D)
+            c.rect(x + 1, y + 1, x + 14, y + 7, tone)
     if moss:
         _speckle(c, seed + 131, 26, [GRASS_D, GRASS])
 

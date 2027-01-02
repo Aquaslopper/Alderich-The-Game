@@ -38,16 +38,16 @@
 ## 3. Step-by-Step Milestone Checklist (Execute One Step Per PR)
 
 ### Phase 1: Polish Core 2.5D Art & Movement (Current Foundation)
-- [done] **Step 1.1 — Sharp `64×128` Sprites, Magenta Cleanup & Walk/Roll Polish:**
+- [x] **Step 1.1 — Sharp `64×128` Sprites, Magenta Cleanup & Walk/Roll Polish:**
   - Upgrade `tools/build_atlases.py` to output `64×128` Hero frames (across 2 VRAM pages) and `80×128` Enemy frames with strict pink-fringe removal and aspect-ratio foot alignment.
   - Set `STRIDE_STEP` to `ALD_FX(40)` (keeping `PLAYER_SPEED = 9216`) and add 2D screen-corner billboard rotation during `ALD_ACTOR_ROLL`.
 
 ### Phase 2: The Alderich Overworld (Canonical Coordinates & Terrain)
-- [done] **Step 2.1 — Sync Upstream `Aquaslopper/Alderich` Coordinates & Data (`tools/sync_alderich.py`):**
+- [x] **Step 2.1 — Sync Upstream `Aquaslopper/Alderich` Coordinates & Data (`tools/sync_alderich.py`):**
   - `tools/sync_alderich.py fetch` downloads `AGENTS.md` + all `data/*.json` from the canonical source via the GitHub contents API into `data/upstream/` (with a `source.json` SHA manifest); `compile` bakes them into `src/generated/world_atlas_data.h`.
   - Generated tables preserve the exact canonical schematic atlas percentages (`atlas.x`/`atlas.y`, 0–100) for all **16 settlements**, their **27 major landmarks** (from each town's `notable` list, anchored to the settlement's coordinates), all **7 ruins** (region + threat), and the **6 settlement regions**; `src/world_atlas.c/.h` provides id/index/coordinate lookups.
   - `CMakeLists.txt` regenerates the header at build time and `.github/workflows/build.yml` verifies it is current (`git diff --exit-code`).
-- [done] **Step 2.2 — Overworld Terrain Atlas & Heightmap Renderer (`ZONE_OVERWORLD`):**
+- [x] **Step 2.2 — Overworld Terrain Atlas & Heightmap Renderer (`ZONE_OVERWORLD`):**
   - Create a 256×256 4-bit **Overworld Terrain Atlas** (grassland, cobblestone roads, coast/sea water, dark forest, mountain rock, Mournlands ash) + miniature landmark icons (towers, villages, ruin arches).
   - Build a streaming/chunked 3D PS1 overworld heightmap renderer (`src/overworld.c`) mapped to the canonical coordinates from `Aquaslopper/Alderich`, complete with Grey Wind distance fog, compass/minimap coordinates on HUD (`SELECT` or `START` map overlay), and road paths connecting settlements.
 - [ ] **Step 2.3 — Overworld Encounters & Seamless Zone Entry:**

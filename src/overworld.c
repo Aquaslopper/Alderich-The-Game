@@ -218,13 +218,14 @@ static void resolve_settlements(void) {
     }
 }
 
-/* Towns are founded on dry, buildable ground: within TOWN_LIFT_RADIUS of a
- * settlement, the ground is eased upward toward TOWN_LIFT_HEIGHT (only
- * upward, never downward).  Martial law for the Mirrormere basin and the
- * Stormreach surf, which otherwise swallow the very places the keeper
- * drew. */
-#define TOWN_LIFT_RADIUS 55
-#define TOWN_LIFT_HEIGHT 8
+/* Towns are founded on dry, buildable ground: a flat plateau of
+ * TOWN_LIFT_HEIGHT within TOWN_LIFT_PLATEAU of each settlement, eased back
+ * into the surrounding terrain out to TOWN_LIFT_RADIUS (only upward, never
+ * downward).  Without the plateau, deep basins such as Lake Mirrormere would
+ * still drown the villages the keeper drew at their centres. */
+#define TOWN_LIFT_RADIUS 60
+#define TOWN_LIFT_PLATEAU 32
+#define TOWN_LIFT_HEIGHT 10
 static int32_t lift_town(int32_t x, int32_t z, int32_t h) {
     int32_t i;
 
@@ -234,20 +235,27 @@ static int32_t lift_town(int32_t x, int32_t z, int32_t h) {
         uint32_t d2 = (uint32_t)(dx * dx + dz * dz);
         if (d2 < TOWN_LIFT_RADIUS * TOWN_LIFT_RADIUS) {
             uint32_t dist = ald_isqrt(d2);
-            int32_t lift;
+            int32_t factor;
             if (h >= TOWN_LIFT_HEIGHT) {
                 continue;
             }
-            lift = (int32_t)((TOWN_LIFT_HEIGHT - h) *
-                ((uint32_t)(TOWN_LIFT_RADIUS - (int32_t)dist)));
-            h += lift / TOWN_LIFT_RADIUS;
+            if (dist <= TOWN_LIFT_PLATEAU) {
+                factor = 100;
+            } else {
+                factor = 100 * (int32_t)(TOWN_LIFT_RADIUS - dist) /
+                    (TOWN_LIFT_RADIUS - TOWN_LIFT_PLATEAU);
+            }
+            h += ((TOWN_LIFT_HEIGHT - h) * factor + 50) / 100;
+            if (dist <= TOWN_LIFT_PLATEAU && h < TOWN_LIFT_HEIGHT) {
+                h = TOWN_LIFT_HEIGHT;
+            }
         }
     }
     return h;
 }
 
-/* Squared distance from point P to segment AB, in (unit, unit)^2.  All
- * inputs are 1.19.12; the internal math is int64 so nothing overflows. */
+/* Squared distance from point P to segment AB, in the caller's fixed-point
+ * scale squared.  int64 intermediates keep every road segment exact. */
 static int64_t dist_sq_to_segment(
     int64_t px, int64_t pz, int64_t ax, int64_t az, int64_t bx, int64_t bz
 ) {
@@ -307,11 +315,10 @@ static void resolve_roads(void) {
 
 static int32_t tile_has_road(int32_t cx, int32_t cz) {
     int32_t half = ALD_OW_ROAD_HALF;
-    /* Work on 1.15.19 coordinates (fixed >> 4): the distance test only needs
-     * whole-part precision and the widest road spans about 533 units, whose
-     * squared intermediates sit at ~8.7e18 in raw 1.19.12 -- uncomfortably
-     * close to the int64 ceiling.  Scaled down 16x every product keeps a
-     * factor of 256 of headroom. */
+    /* All road endpoints are 1.19.12 (4096/unit).  Dividing every coordinate
+     * by 16 scales the whole problem by 256: squared intermediates stay far
+     * below the int64 ceiling even for the longest 1600-unit road segment,
+     * and the squared half-width limit scales by the same 256^2. */
     int64_t limit = ((int64_t)half * half * ALD_ONE * ALD_ONE) >> 8;
     int64_t px = ALD_FX(cx) >> 4;
     int64_t pz = ALD_FX(cz) >> 4;
@@ -349,40 +356,45 @@ static int32_t tile_index(int32_t i, int32_t j) {
     return j * ALD_OW_TILE_N + i;
 }
 
-/* Biome test helpers, in world units.  Region borders are the schematic
- * atlas bands, widened in world units. */
-static int32_t in_mournlands(int32_t cz) {
-    return cz > (74 - 50) * ALD_OW_ATLAS_SCALE;   /* atlas y > 74 */
+/* Biome test helpers, in world units.  Region borders follow the schematic
+ * atlas bands with a coherent noise wobble so they do not look like boxes. */
+static int32_t in_mournlands(int32_t cz, int32_t edge) {
+    return cz > (74 - 50) * ALD_OW_ATLAS_SCALE + edge;   /* atlas y > 74 */
 }
 
-static int32_t in_ashen_marches(int32_t cx, int32_t cz) {
-    return cx > (58 - 50) * ALD_OW_ATLAS_SCALE &&
-           cz < (30 - 50) * ALD_OW_ATLAS_SCALE;   /* atlas x > 58, y < 30 */
+static int32_t in_ashen_marches(int32_t cx, int32_t cz, int32_t edge) {
+    return cx > (58 - 50) * ALD_OW_ATLAS_SCALE + edge &&
+           cz < (30 - 50) * ALD_OW_ATLAS_SCALE - edge;   /* atlas x > 58, y < 30 */
 }
 
-static int32_t in_thornwood(int32_t cx, int32_t cz) {
-    return cx > (68 - 50) * ALD_OW_ATLAS_SCALE &&
-           cz > (36 - 50) * ALD_OW_ATLAS_SCALE &&
-           cz < (66 - 50) * ALD_OW_ATLAS_SCALE;
+static int32_t in_thornwood(int32_t cx, int32_t cz, int32_t edge) {
+    return cx > (68 - 50) * ALD_OW_ATLAS_SCALE + edge &&
+           cz > (36 - 50) * ALD_OW_ATLAS_SCALE + edge &&
+           cz < (66 - 50) * ALD_OW_ATLAS_SCALE - edge;
 }
 
 static void classify_tile(int32_t i, int32_t j, int32_t cx, int32_t cz,
                           int32_t height) {
     int32_t index = tile_index(i, j);
     int32_t biome;
+    int32_t edge;
     uint32_t variant = noise_hash(i * 2 + 1, j * 2 + 1, 91);
+
+    /* +/-60 world units (a little over one tile) of smooth boundary wobble. */
+    edge = ((value_noise(cx + ALD_OW_HALF, cz + ALD_OW_HALF, 110, 137) - 512) *
+            120) >> 10;
 
     if (height <= ALD_OW_WATER_LEVEL) {
         biome = height < -10 ? ALD_OW_BIOME_WATER_DEEP :
                                ALD_OW_BIOME_WATER_SHALLOW;
     } else if (height <= 3) {
         biome = ALD_OW_BIOME_SHORE;
-    } else if (in_mournlands(cz)) {
+    } else if (in_mournlands(cz, edge)) {
         biome = (variant & 3) == 0 ? ALD_OW_BIOME_ASH_BONE : ALD_OW_BIOME_ASH;
-    } else if (in_ashen_marches(cx, cz)) {
-        biome = (cz < -430 && (variant & 1)) ?
+    } else if (in_ashen_marches(cx, cz, edge)) {
+        biome = (cz < -430 + edge && (variant & 1)) ?
             ALD_OW_BIOME_ROCK_SNOW : ALD_OW_BIOME_ROCK;
-    } else if (in_thornwood(cx, cz)) {
+    } else if (in_thornwood(cx, cz, edge)) {
         biome = ALD_OW_BIOME_FOREST;
     } else {
         biome = ALD_OW_BIOME_GRASS;
@@ -518,17 +530,17 @@ static void bake_tile_shades(void) {
             /* Sun low in the west (the Grey Wind): west-facing slopes catch
              * it.  Neighbouring rows pick up a weaker north-light term.  A
              * small hash jitter keeps big faces from banding. */
-            shade = 176 + (h_west - h_east) + ((h_south - h_north) >> 1);
+            shade = 214 + (h_west - h_east) + ((h_south - h_north) >> 1);
             shade += (int32_t)(noise_hash(i, j, 91) & 15u) - 8;
             if (ow_tile_biome[index] == ALD_OW_BIOME_WATER_DEEP ||
                 ow_tile_biome[index] == ALD_OW_BIOME_WATER_SHALLOW ||
                 ow_tile_biome[index] == ALD_OW_BIOME_WATER_FOAM) {
-                shade = 200 + (int32_t)(noise_hash(i, j, 57) & 15u);
+                shade = 224 + (int32_t)(noise_hash(i, j, 57) & 15u);
             }
-            if (shade < 80) {
-                shade = 80;
-            } else if (shade > 236) {
-                shade = 236;
+            if (shade < 160) {
+                shade = 160;
+            } else if (shade > 246) {
+                shade = 246;
             }
             ow_tile_shade[index] = (uint8_t)shade;
         }

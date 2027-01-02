@@ -1,247 +1,205 @@
 #!/usr/bin/env python3
-"""Host-side simulation of src/overworld.c's bake, used to verify the terrain
-is sane before the MIPS build.  Mirrors the C integer math exactly (uint32
-wrap-around included) and renders a preview PNG of the map + the START-map
-overlay layout.  Development tool, not shipped."""
+"""Render a host-side preview of the real C overworld bake.
 
-import json
+Instead of reimplementing the heightmap, road and biome math in Python (which
+drifts from src/overworld.c), this tool compiles src/overworld.c,
+src/ald_math.c and src/world_atlas.c against tiny PS1 SDK stubs on the host,
+runs overworld_bake(), and draws assets/overworld_preview.png from the exact
+tables the game uses.  Development/verification tool, not shipped.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
 import sys
+import tempfile
+from collections import Counter
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
-from build_atlases import write_rgb_png, read_png  # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+from build_atlases import write_rgb_png  # noqa: E402
 
 GRID_N = 33
 TILE_N = 32
-SPACING = 50
-HALF = 800
-WATER = 0
-SEA_START = -450
+MARKER_COUNT = 23
+SETTLEMENT_COUNT = 16
+SCALE = 8
 
-BIOME_NAMES = ['grass','forest','water_deep','water_shallow','water_foam','shore',
-               'road','road_worn','road_moss','road_moss_worn','rock','rock_snow','ash','ash_bone']
-BIOME_COLORS = [(56,102,48),(32,60,34),(26,52,92),(38,76,122),(66,116,156),(122,114,90),
-                (118,112,98),(104,98,86),(88,102,64),(84,90,62),(98,94,88),(158,154,142),
-                (114,110,102),(140,136,124)]
+# Mirrors ow_map_color[] in src/render.c.
+BIOME_NAMES = [
+    "grass", "forest", "water_deep", "water_shallow", "water_foam", "shore",
+    "road", "road_worn", "road_moss", "road_moss_worn", "rock", "rock_snow",
+    "ash", "ash_bone",
+]
+BIOME_COLORS = [
+    (56, 102, 48), (32, 60, 34), (26, 52, 92), (38, 76, 122),
+    (66, 116, 156), (122, 114, 90), (118, 112, 98), (104, 98, 86),
+    (88, 102, 64), (84, 90, 62), (98, 94, 88), (158, 154, 142),
+    (114, 110, 102), (140, 136, 124),
+]
 
-M = 0xFFFFFFFF
+STUB_PSXGTE_H = """\
+#ifndef STUB_PSXGTE_H
+#define STUB_PSXGTE_H
+#include <math.h>
+#include <stdint.h>
+/* PSn00bSDK GTE sine/cosine: 1.12 angle -> 1.12 result.  Host-only stub. */
+static inline int32_t isin(int32_t angle) {
+    return (int32_t)lround(sin((double)angle * 3.14159265358979323846 / 2048.0) * 4096.0);
+}
+static inline int32_t icos(int32_t angle) {
+    return (int32_t)lround(cos((double)angle * 3.14159265358979323846 / 2048.0) * 4096.0);
+}
+#endif
+"""
 
-def u32(v):
-    return v & M
+STUB_PSXPAD_H = """\
+#ifndef STUB_PSXPAD_H
+#define STUB_PSXPAD_H
+#define PAD_UP      (1 << 12)
+#define PAD_DOWN    (1 << 13)
+#define PAD_LEFT    (1 << 14)
+#define PAD_RIGHT   (1 << 15)
+#define PAD_L1      (1 << 10)
+#define PAD_START   (1 << 11)
+#endif
+"""
 
-def noise_hash(x, y, seed):
-    h = u32(x * 374761393 + y * 668265263 + seed * 2246822519)
-    h = u32(u32(h ^ (h >> 13)) * 1274126177)
-    h ^= h >> 16
-    return h & 1023
+HARNESS_C = """\
+#include <stdio.h>
+#include "overworld.h"
+#include "world_atlas.h"
 
-def smooth_step(t):
-    return (t * t * (3072 - 2 * t)) >> 20
+int main(void) {
+    int i, j, k;
+    overworld_bake();
+    for (j = 0; j < ALD_OW_GRID_N; ++j) {
+        for (i = 0; i < ALD_OW_GRID_N; ++i) {
+            printf("h %d %d %d\\n", i, j,
+                   overworld_heights()[j * ALD_OW_GRID_N + i]);
+        }
+    }
+    for (j = 0; j < ALD_OW_TILE_N; ++j) {
+        for (i = 0; i < ALD_OW_TILE_N; ++i) {
+            k = j * ALD_OW_TILE_N + i;
+            printf("t %d %d %d %d %d %d\\n", i, j,
+                   overworld_tile_biome()[k],
+                   overworld_tile_cell_col()[k],
+                   overworld_tile_cell_row()[k],
+                   overworld_tile_shade()[k]);
+        }
+    }
+    for (i = 0; i < ALD_OW_MARKER_COUNT; ++i) {
+        const AldOverworldMarker *m = &overworld_markers()[i];
+        printf("m %d %d %d %d %s\\n", m->atlas_x, m->atlas_y,
+               m->world_x, m->world_z, m->name != NULL ? m->name : "");
+    }
+    return 0;
+}
+"""
 
-def value_noise(x, z, cell, seed):
-    fx = int(x // cell)
-    fz = int(z // cell)
-    tx = (x - fx * cell) * 1024 // cell
-    tz = (z - fz * cell) * 1024 // cell
-    sx = smooth_step(tx)
-    sz = smooth_step(tz)
-    a, b, c, d = (noise_hash(fx, fz, seed), noise_hash(fx + 1, fz, seed),
-                  noise_hash(fx, fz + 1, seed), noise_hash(fx + 1, fz + 1, seed))
-    top = a + (((b - a) * sx) >> 10)
-    bot = c + (((d - c) * sx) >> 10)
-    return top + (((bot - top) * sz) >> 10)
 
-ANCHORS = [(71,24,168,10),(65,18,118,9),(80,44,38,9),(84,54,30,7),(47,46,26,9),
-           (61,40,-64,8),(60,35,-30,5),(46,83,-16,12),(50,79,-12,8)]
+def run_bake() -> tuple[list[list[int]], list[list[int]], list[tuple]]:
+    """Compile and execute the C bake, returning heights, biomes and markers."""
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if cc is None:
+        raise RuntimeError("no host C compiler found (need cc, gcc or clang)")
 
-def isqrt(v):
-    return int(v ** 0.5)
+    with tempfile.TemporaryDirectory(prefix="alderich-preview-") as tmp:
+        tmp_path = Path(tmp)
+        (tmp_path / "psxgte.h").write_text(STUB_PSXGTE_H, encoding="utf-8")
+        (tmp_path / "psxpad.h").write_text(STUB_PSXPAD_H, encoding="utf-8")
+        (tmp_path / "harness.c").write_text(HARNESS_C, encoding="utf-8")
+        binary = tmp_path / "bake"
+        subprocess.run(
+            [
+                cc, "-std=c11", "-O2", "-Wall", "-Wextra",
+                "-I", str(tmp_path),
+                "-I", str(ROOT / "src"),
+                "-I", str(ROOT / "src" / "generated"),
+                "-o", str(binary),
+                str(tmp_path / "harness.c"),
+                str(ROOT / "src" / "overworld.c"),
+                str(ROOT / "src" / "ald_math.c"),
+                str(ROOT / "src" / "world_atlas.c"),
+                "-lm",
+            ],
+            check=True,
+        )
+        output = subprocess.run(
+            [str(binary)], check=True, capture_output=True, text=True
+        ).stdout
 
-TOWNS = [((t['atlas']['x'] - 50) * 16, (t['atlas']['y'] - 50) * 16) for t in
-         __import__('json').load(open('data/upstream/towns.json'))['towns']]
+    heights = [[0] * GRID_N for _ in range(GRID_N)]
+    biomes = [[0] * TILE_N for _ in range(TILE_N)]
+    markers: list[tuple] = []
+    for line in output.splitlines():
+        parts = line.split(" ", 5)
+        kind = parts[0]
+        if kind == "h":
+            heights[int(parts[2])][int(parts[1])] = int(parts[3])
+        elif kind == "t":
+            biomes[int(parts[2])][int(parts[1])] = int(parts[3])
+        elif kind == "m":
+            markers.append(
+                (int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]),
+                 parts[5] if len(parts) > 5 else "")
+            )
+    if (len(markers) != MARKER_COUNT or
+            any(len(row) != GRID_N for row in heights) or
+            any(len(row) != TILE_N for row in biomes)):
+        raise RuntimeError("unexpected C bake output")
+    return heights, biomes, markers
 
-def lift_town(x, z, h):
-    for tx, tz in TOWNS:
-        dx, dz = x - tx, z - tz
-        d2 = dx * dx + dz * dz
-        if d2 < 55 * 55:
-            dist = isqrt(d2)
-            if h < 8:
-                h += (8 - h) * (55 - dist) // 55
-    return h
 
-def world_to_atlas(w):
-    if w < -HALF:
-        return 0
-    a = (w + HALF) // 16
-    return min(100, a)
+def main() -> None:
+    heights, biomes, markers = run_bake()
 
-def height_at(x, z):
-    h = (value_noise(x + HALF, z + HALF, 150, 17) * 46) >> 10
-    h += (value_noise(x + HALF, z + HALF, 62, 41) * 16) >> 10
-    ax, az = world_to_atlas(x), world_to_atlas(z)
-    for pax, paz, ph, pr in ANCHORS:
-        dx, dz = ax - pax, az - paz
-        d2 = dx * dx + dz * dz
-        r2 = pr * pr
-        if d2 < r2:
-            h += (ph * (r2 - d2)) // r2
-    coast = SEA_START + ((value_noise(x + HALF, z + HALF, 80, 77) - 512) >> 3)
-    if x < coast:
-        h -= ((coast - x) * 12) >> 4
-    ldx, ldz = ax - 61, az - 40
-    in_lake = ldx * ldx + ldz * ldz < 100
-    if not in_lake and x >= coast and h < 3:
-        h = 3
-    h = lift_town(x, z, h)
-    return h
+    flat_heights = [h for row in heights for h in row]
+    print("min height %d, max height %d" % (min(flat_heights), max(flat_heights)))
+    for atlas_x, atlas_y, wx, wz, name in markers[:SETTLEMENT_COUNT]:
+        h = heights[(wz + 800) // 50][(wx + 800) // 50]
+        print("%-28s atlas(%3d,%3d) world(%5d,%5d) h=%4d %s" %
+              (name, atlas_x, atlas_y, wx, wz, h,
+               "WATER!" if h <= 0 else "ok"))
+    counts = Counter(b for row in biomes for b in row)
+    road_tiles = sum(counts[b] for b in (6, 7, 8, 9))
+    print("road tiles %d" % road_tiles)
+    for b in sorted(counts):
+        print("biome %-14s %4d" % (BIOME_NAMES[b], counts[b]))
 
-def in_mournlands(cz):
-    return cz > (74 - 50) * 16
+    size = TILE_N * SCALE
+    img = [(0, 0, 0)] * (size * size)
+    for j in range(TILE_N):
+        for i in range(TILE_N):
+            color = BIOME_COLORS[biomes[j][i]]
+            for dy in range(SCALE):
+                for dx in range(SCALE):
+                    img[(j * SCALE + dy) * size + i * SCALE + dx] = color
 
-def in_ashen(cx, cz):
-    return cx > (58 - 50) * 16 and cz < (30 - 50) * 16
+    def setpix(x: int, y: int, color: tuple[int, int, int]) -> None:
+        if 0 <= x < size and 0 <= y < size:
+            img[y * size + x] = color
 
-def in_thornwood(cx, cz):
-    return (cx > (68 - 50) * 16 and cz > (36 - 50) * 16 and cz < (66 - 50) * 16)
+    for index, (atlas_x, atlas_y, _, _, _) in enumerate(markers):
+        px = (atlas_x * size) // 100
+        py = (atlas_y * size) // 100
+        if index < SETTLEMENT_COUNT:
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    setpix(px + dx, py + dy, (255, 255, 255))
+        else:
+            setpix(px, py, (255, 60, 60))
+            for d in (-1, 1):
+                setpix(px + d, py, (255, 60, 60))
+                setpix(px, py + d, (255, 60, 60))
 
-towns = json.load(open('data/upstream/towns.json'))['towns']
-by_id = {t['id']: t for t in towns}
+    out = ROOT / "assets" / "overworld_preview.png"
+    write_rgb_png(out, size, size, img)
+    print("wrote %s" % out)
 
-def classify(i, j, h):
-    cx = -HALF + i * SPACING + SPACING // 2
-    cz = -HALF + j * SPACING + SPACING // 2
-    v = noise_hash(i * 2 + 1, j * 2 + 1, 91)
-    if h <= WATER:
-        biome = 2 if h < -10 else 3
-    elif h <= 3:
-        biome = 5
-    elif in_mournlands(cz):
-        biome = 12 if (v & 3) == 0 else 12 - 1
-        biome = 12 if (v & 3) == 0 else 12
-        biome = 13 if (v & 3) == 0 else 12
-    elif in_ashen(cx, cz):
-        biome = 11 if (cz < -430 and (v & 1)) else 10
-    elif in_thornwood(cx, cz):
-        biome = 1
-    else:
-        biome = 0
-    return biome
 
-ROADS = [("alderhelm","hearthcross"),("hearthcross","ravensbridge"),("ravensbridge","silverford"),
-         ("silverford","barrowgate"),("barrowgate","velmora-ruin"),("ravensbridge","stormhaven"),
-         ("stormhaven","hollow-quay"),("hollow-quay","saltmere"),("stormhaven","saltmere"),
-         ("hearthcross","thornhollow"),("thornhollow","thornwatch"),("thornhollow","eastern-ford"),
-         ("alderhelm","lamp-shore"),("lamp-shore","mirrormere"),("mirrormere","silverford"),
-         ("alderhelm","highcrag"),("highcrag","ironhold")]
-
-def atlas_world(t):
-    return ((t['atlas']['x'] - 50) * 16, (t['atlas']['y'] - 50) * 16)
-
-def dist_sq_seg(px, pz, ax, az, bx, bz):
-    abx, abz = bx - ax, bz - az
-    apx, apz = px - ax, pz - az
-    length_sq = abx * abx + abz * abz
-    if length_sq == 0:
-        return apx * apx + apz * apz
-    t = apx * abx + apz * abz
-    if t <= 0:
-        return apx * apx + apz * apz
-    if t >= length_sq:
-        return (px - bx) ** 2 + (pz - bz) ** 2
-    cx = ax + (t * abx) // length_sq
-    cz = az + (t * abz) // length_sq
-    return (px - cx) ** 2 + (pz - cz) ** 2
-
-road_pts = []
-for a, b in ROADS:
-    if a in by_id and b in by_id:
-        road_pts.append((atlas_world(by_id[a]), atlas_world(by_id[b])))
-
-heights = [[0] * GRID_N for _ in range(GRID_N)]
-for j in range(GRID_N):
-    for i in range(GRID_N):
-        x = -HALF + i * SPACING
-        z = -HALF + j * SPACING
-        heights[j][i] = max(-320, min(320, height_at(x, z)))
-
-tile_biome = [[0] * TILE_N for _ in range(TILE_N)]
-tile_h = [[0] * TILE_N for _ in range(TILE_N)]
-for j in range(TILE_N):
-    for i in range(TILE_N):
-        h = (heights[j][i] + heights[j][i + 1] + heights[j + 1][i] + heights[j + 1][i + 1]) >> 2
-        biome = classify(i, j, h)
-        cx = -HALF + i * SPACING + SPACING // 2
-        cz = -HALF + j * SPACING + SPACING // 2
-        if biome in (0, 1, 12, 13, 10, 11):
-            for (ax, az), (bx, bz) in road_pts:
-                if dist_sq_seg(cx, cz, ax, az, bx, bz) < 28 * 28:
-                    v = noise_hash(i * 2 + 1, j * 2 + 1, 91)
-                    biome = [6, 7, 8, 9][v & 3]
-                    break
-        tile_biome[j][i] = biome
-        tile_h[j][i] = h
-
-# foam pass
-for j in range(TILE_N):
-    for i in range(TILE_N):
-        if tile_biome[j][i] != 3:
-            continue
-        land = False
-        for dj in (-1, 0, 1):
-            for di in (-1, 0, 1):
-                ni, nj = i + di, j + dj
-                if 0 <= ni < TILE_N and 0 <= nj < TILE_N:
-                    if tile_biome[nj][ni] not in (2, 3):
-                        land = True
-        if land:
-            tile_biome[j][i] = 4
-
-print('min height', min(map(min, heights)), 'max', max(map(max, heights)))
-for t in towns:
-    wx, wz = atlas_world(t)
-    h = height_at(wx, wz)
-    print('%-14s atlas(%3d,%3d) world(%5d,%5d) h=%4d %s' %
-          (t['id'], t['atlas']['x'], t['atlas']['y'], wx, wz, h,
-           'WATER!' if h <= 0 else 'ok'))
-print('road tiles', sum(row.count(6) + row.count(7) + row.count(8) + row.count(9) for row in tile_biome))
-from collections import Counter
-c = Counter(b for row in tile_biome for b in row)
-for b in sorted(c):
-    print('biome %-14s %4d' % (BIOME_NAMES[b], c[b]))
-
-# Render the map 4x for eyeballing
-scale = 8
-img = [(0, 0, 0)] * (TILE_N * scale * TILE_N * scale)
-for j in range(TILE_N):
-    for i in range(TILE_N):
-        col = BIOME_COLORS[tile_biome[j][i]]
-        for dy in range(scale):
-            for dx in range(scale):
-                img[(j * scale + dy) * TILE_N * scale + i * scale + dx] = col
-
-# Settlement dots (white) and ruins (red) only; roads are terrain now.
-def setpix(x, y, col):
-    if 0 <= x < TILE_N * scale and 0 <= y < TILE_N * scale:
-        img[y * TILE_N * scale + x] = col
-RUINS = [("velmora","velmora-ruin",26,18),("embervein","highcrag",-44,-34),("eastern-ford","eastern-ford",30,24),
-         ("sunken-bell","ravensbridge",38,26),("barrowgate","barrowgate",32,-22),("spire","alderhelm",32,-26),
-         ("hollow-quay","hollow-quay",32,-18)]
-for t in towns:
-    wx, wz = atlas_world(t)
-    px = (wx + HALF) * TILE_N * scale // 1600
-    py = (wz + HALF) * TILE_N * scale // 1600
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            setpix(px + dx, py + dy, (255, 255, 255))
-for _, anchor, dx, dz in RUINS:
-    wx, wz = atlas_world(by_id[anchor])
-    px = (wx + dx + HALF) * TILE_N * scale // 1600
-    py = (wz + dz + HALF) * TILE_N * scale // 1600
-    setpix(px, py, (255, 60, 60))
-    for d in (-1, 1):
-        setpix(px + d, py, (255, 60, 60))
-        setpix(px, py + d, (255, 60, 60))
-
-write_rgb_png(Path('assets/overworld_preview.png'), TILE_N * scale, TILE_N * scale, img)
-print('wrote assets/overworld_preview.png')
+if __name__ == "__main__":
+    main()
