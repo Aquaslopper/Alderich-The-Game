@@ -8,7 +8,6 @@
 #include <string.h>
 #include <psxpad.h>
 #include "overworld.h"
-#include "portals.h"
 #include "world_atlas.h"
 #include "ald_math.h"
 
@@ -190,30 +189,12 @@ static const OwRoad OW_ROADS[] = {
 };
 #define OW_ROAD_COUNT (int32_t)(sizeof(OW_ROADS) / sizeof(OW_ROADS[0]))
 
-/* Extra off-road ruin trails from testbuild/src/data/lore.ts, in atlas
- * percentages, so every canonical ruin has a visible approach path. */
-static const struct {
-    int16_t ax;
-    int16_t az;
-    int16_t bx;
-    int16_t bz;
-} OW_TRAILS[] = {
-    { 71, 24, 75, 31 },   /* Ironhold -> Embervein Deep Seal */
-    { 50, 69, 55, 64 },   /* Silverford -> Sunken Bell Depths */
-    { 84, 54, 90, 52 },   /* Eastern Ford -> Eastern Ford ruin */
-    { 50, 79, 47, 84 },   /* Barrowgate -> Last Gate Barrows */
-    { 47, 46, 51, 42 },   /* Alderhelm -> Spire Third Drawer */
-    { 22, 63, 20, 70 },   /* Hollow Quay -> Crewless Berth */
-    { 47, 84, 42, 86 }    /* Last Gate -> Velmora Mournstone Vault */
-};
-#define OW_TRAIL_COUNT (int32_t)(sizeof(OW_TRAILS) / sizeof(OW_TRAILS[0]))
-
 typedef struct {
     int32_t x;                          /* 1.19.12 world units */
     int32_t z;
 } OwPoint;
 
-static OwPoint road_points[(OW_ROAD_COUNT + OW_TRAIL_COUNT) * 2];
+static OwPoint road_points[OW_ROAD_COUNT * 2];
 static int32_t road_count;
 
 /* Settlement world positions, whole world units.  Filled by
@@ -330,38 +311,6 @@ static void resolve_roads(void) {
             ALD_FX((b->atlas_y - 50) * ALD_OW_ATLAS_SCALE);
         ++road_count;
     }
-    for (i = 0; i < OW_TRAIL_COUNT; ++i) {
-        road_points[road_count * 2].x =
-            ALD_FX((OW_TRAILS[i].ax - 50) * ALD_OW_ATLAS_SCALE);
-        road_points[road_count * 2].z =
-            ALD_FX((OW_TRAILS[i].az - 50) * ALD_OW_ATLAS_SCALE);
-        road_points[road_count * 2 + 1].x =
-            ALD_FX((OW_TRAILS[i].bx - 50) * ALD_OW_ATLAS_SCALE);
-        road_points[road_count * 2 + 1].z =
-            ALD_FX((OW_TRAILS[i].bz - 50) * ALD_OW_ATLAS_SCALE);
-        ++road_count;
-    }
-}
-
-/* Squared distance from a whole-unit world position to the nearest road
- * segment, in the scaled fixed-point space of dist_sq_to_segment(). */
-static int64_t road_distance_sq(int32_t wx, int32_t wz) {
-    int64_t px = ALD_FX(wx) >> 4;
-    int64_t pz = ALD_FX(wz) >> 4;
-    int64_t best = 0x7FFFFFFFFFFFFFLL;
-    int32_t i;
-
-    for (i = 0; i < road_count; ++i) {
-        const OwPoint *a = &road_points[i * 2];
-        const OwPoint *b = &road_points[i * 2 + 1];
-        int64_t d2 = dist_sq_to_segment(
-            px, pz, (int64_t)a->x >> 4, (int64_t)a->z >> 4,
-            (int64_t)b->x >> 4, (int64_t)b->z >> 4);
-        if (d2 < best) {
-            best = d2;
-        }
-    }
-    return best;
 }
 
 static int32_t tile_has_road(int32_t cx, int32_t cz) {
@@ -371,12 +320,20 @@ static int32_t tile_has_road(int32_t cx, int32_t cz) {
      * below the int64 ceiling even for the longest 1600-unit road segment,
      * and the squared half-width limit scales by the same 256^2. */
     int64_t limit = ((int64_t)half * half * ALD_ONE * ALD_ONE) >> 8;
-    return road_distance_sq(cx, cz) < limit;
-}
+    int64_t px = ALD_FX(cx) >> 4;
+    int64_t pz = ALD_FX(cz) >> 4;
+    int32_t i;
 
-int32_t overworld_road_near(int32_t world_x, int32_t world_z, int32_t margin) {
-    int64_t limit = ((int64_t)margin * margin * ALD_ONE * ALD_ONE) >> 8;
-    return road_distance_sq(world_x, world_z) < limit;
+    for (i = 0; i < road_count; ++i) {
+        const OwPoint *a = &road_points[i * 2];
+        const OwPoint *b = &road_points[i * 2 + 1];
+        if (dist_sq_to_segment(px, pz,
+                (int64_t)a->x >> 4, (int64_t)a->z >> 4,
+                (int64_t)b->x >> 4, (int64_t)b->z >> 4) < limit) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -388,7 +345,6 @@ static uint8_t ow_tile_biome[ALD_OW_TILE_N * ALD_OW_TILE_N];
 static uint8_t ow_tile_col[ALD_OW_TILE_N * ALD_OW_TILE_N];
 static uint8_t ow_tile_row[ALD_OW_TILE_N * ALD_OW_TILE_N];
 static uint8_t ow_tile_shade[ALD_OW_TILE_N * ALD_OW_TILE_N];
-static uint8_t ow_chunk_water[ALD_OW_CHUNK_N * ALD_OW_CHUNK_N];
 static AldOverworldMarker ow_markers[ALD_OW_MARKER_COUNT];
 static int32_t ow_baked;
 
@@ -573,10 +529,8 @@ static void bake_tile_shades(void) {
 
             /* Sun low in the west (the Grey Wind): west-facing slopes catch
              * it.  Neighbouring rows pick up a weaker north-light term.  A
-             * small hash jitter keeps big faces from banding.  With 20-unit
-             * spacing the local gradient is half the old 50-unit one, so the
-             * directional terms are doubled to keep the same relief. */
-            shade = 214 + ((h_west - h_east) << 1) + (h_south - h_north);
+             * small hash jitter keeps big faces from banding. */
+            shade = 214 + (h_west - h_east) + ((h_south - h_north) >> 1);
             shade += (int32_t)(noise_hash(i, j, 91) & 15u) - 8;
             if (ow_tile_biome[index] == ALD_OW_BIOME_WATER_DEEP ||
                 ow_tile_biome[index] == ALD_OW_BIOME_WATER_SHALLOW ||
@@ -681,27 +635,8 @@ void overworld_bake(void) {
         }
     }
 
-    /* Mark chunks that contain any water tile so the renderer only projects
-     * the flat y=0 water plane for those chunks. */
-    memset(ow_chunk_water, 0, sizeof(ow_chunk_water));
-    for (j = 0; j < ALD_OW_TILE_N; ++j) {
-        for (i = 0; i < ALD_OW_TILE_N; ++i) {
-            int32_t b = ow_tile_biome[tile_index(i, j)];
-            if (b == ALD_OW_BIOME_WATER_DEEP ||
-                b == ALD_OW_BIOME_WATER_SHALLOW ||
-                b == ALD_OW_BIOME_WATER_FOAM) {
-                ow_chunk_water[(j / ALD_OW_CHUNK_TILES) * ALD_OW_CHUNK_N +
-                               (i / ALD_OW_CHUNK_TILES)] = 1;
-            }
-        }
-    }
-
     bake_markers();
     ow_baked = 1;
-}
-
-const uint8_t *overworld_chunk_water(void) {
-    return ow_chunk_water;
 }
 
 const int16_t *overworld_heights(void) {
@@ -729,45 +664,22 @@ const AldOverworldMarker *overworld_markers(void) {
 }
 
 int32_t overworld_height_at(int32_t x_fixed, int32_t z_fixed) {
-    int32_t xn = ALD_TO_UNITS(x_fixed) + ALD_OW_HALF;
-    int32_t zn = ALD_TO_UNITS(z_fixed) + ALD_OW_HALF;
-    int32_t i = xn / ALD_OW_SPACING;
-    int32_t j = zn / ALD_OW_SPACING;
-    int32_t tx;
-    int32_t tz;
-    int32_t h00;
-    int32_t h10;
-    int32_t h01;
-    int32_t h11;
-    int32_t top;
-    int32_t bot;
+    int32_t x = ALD_TO_UNITS(x_fixed);
+    int32_t z = ALD_TO_UNITS(z_fixed);
+    int32_t i = (x + ALD_OW_HALF + ALD_OW_SPACING / 2) / ALD_OW_SPACING;
+    int32_t j = (z + ALD_OW_HALF + ALD_OW_SPACING / 2) / ALD_OW_SPACING;
 
     if (i < 0) {
         i = 0;
-    } else if (i >= ALD_OW_GRID_N - 1) {
-        i = ALD_OW_GRID_N - 2;
+    } else if (i >= ALD_OW_GRID_N) {
+        i = ALD_OW_GRID_N - 1;
     }
     if (j < 0) {
         j = 0;
-    } else if (j >= ALD_OW_GRID_N - 1) {
-        j = ALD_OW_GRID_N - 2;
+    } else if (j >= ALD_OW_GRID_N) {
+        j = ALD_OW_GRID_N - 1;
     }
-    /* 1 / 20 in 1.12 = 204.8 -> 205; division-free bilinear weights. */
-    tx = ((xn - i * ALD_OW_SPACING) * 205) >> 12;
-    tz = ((zn - j * ALD_OW_SPACING) * 205) >> 12;
-    if (tx > ALD_ONE) {
-        tx = ALD_ONE;
-    }
-    if (tz > ALD_ONE) {
-        tz = ALD_ONE;
-    }
-    h00 = ow_heights[grid_index(i, j)];
-    h10 = ow_heights[grid_index(i + 1, j)];
-    h01 = ow_heights[grid_index(i, j + 1)];
-    h11 = ow_heights[grid_index(i + 1, j + 1)];
-    top = h00 + (((h10 - h00) * tx) >> 12);
-    bot = h01 + (((h11 - h01) * tx) >> 12);
-    return top + (((bot - top) * tz) >> 12);
+    return ow_heights[grid_index(i, j)];
 }
 
 void overworld_atlas_of(int32_t x_fixed, int32_t z_fixed,
@@ -816,12 +728,6 @@ void overworld_enter(AldGame *game) {
     int32_t ax = alderhelm != NULL ? alderhelm->atlas_x : 47;
     int32_t az = alderhelm != NULL ? alderhelm->atlas_y : 46;
 
-    overworld_enter_at(game,
-        ALD_FX((ax - 50) * ALD_OW_ATLAS_SCALE),
-        ALD_FX(((az + 3) - 50) * ALD_OW_ATLAS_SCALE));
-}
-
-void overworld_enter_at(AldGame *game, int32_t x_fixed, int32_t z_fixed) {
     game->zone = ALD_ZONE_OVERWORLD;
     game->lock_on = 0;
     game->hitstop = 0;
@@ -832,20 +738,10 @@ void overworld_enter_at(AldGame *game, int32_t x_fixed, int32_t z_fixed) {
     game->frame = 0;
     game->player_moving = 0;
     game->map_open = 0;
-    game->local_zone = -1;
-    game->origin_portal = -1;
-    game->encounter_index = -1;
-    game->portal_index = -1;
-    game->exit_prompt = 0;
-    game->transition = 0;
-    game->transition_time = 0;
-    game->transition_target = ALD_ZONE_OVERWORLD;
-    game->transition_portal = -1;
-    game->transition_encounter = -1;
 
     memset(&game->player, 0, sizeof(game->player));
-    game->player.position.x = x_fixed;
-    game->player.position.z = z_fixed;
+    game->player.position.x = ALD_FX((ax - 50) * ALD_OW_ATLAS_SCALE);
+    game->player.position.z = ALD_FX(((az + 3) - 50) * ALD_OW_ATLAS_SCALE);
     game->player.position.y =
         ALD_FX(-overworld_height_at(game->player.position.x,
                                     game->player.position.z));
@@ -1017,28 +913,6 @@ void overworld_update(AldGame *game, const AldInput *input) {
     /* Stand on the terrain surface. */
     player->position.y =
         ALD_FX(-overworld_height_at(player->position.x, player->position.z));
-
-    /* Step 2.3: interactive gate prompt and roaming road encounters.  A gate
-     * always wins over a road wraith so the player can enter a town in peace. */
-    encounter_tick();
-    game->portal_index = portal_nearest(
-        player->position.x, player->position.z, ALD_PORTAL_PROMPT_RADIUS);
-    if (!game->map_open && game->portal_index >= 0 &&
-        (input->pressed & PAD_CROSS)) {
-        game_begin_transition(game, ALD_ZONE_LOCAL, game->portal_index, -1);
-        ow_update_camera(game);
-        return;
-    }
-    if (!game->map_open && game->portal_index < 0) {
-        int32_t hitch = encounter_nearest(
-            player->position.x, player->position.z,
-            ALD_ENCOUNTER_TRIGGER_RADIUS, game->frame);
-        if (hitch >= 0) {
-            game_begin_transition(game, ALD_ZONE_LOCAL, -1, hitch);
-            ow_update_camera(game);
-            return;
-        }
-    }
 
     ow_update_camera(game);
 }

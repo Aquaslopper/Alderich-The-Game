@@ -3,7 +3,6 @@
 #include "game.h"
 #include "world.h"
 #include "overworld.h"
-#include "portals.h"
 
 /* All distances, speeds and positions below are 1.19.12 fixed point; plain
  * numbers in ALD_FX(...) are whole world units.  Timings are frames at 60 Hz. */
@@ -211,28 +210,7 @@ static void resolve_enemy(AldGame *game) {
 }
 
 void game_reset(AldGame *game) {
-    /* Death and START both restart the *current* local-zone template, not the
-     * whole realm: keep which gate/encounter brought us here and the stats
-     * that belong to it. */
-    int32_t local_zone = game->local_zone;
-    int32_t origin_portal = game->origin_portal;
-    int32_t encounter_index = game->encounter_index;
-    int32_t enemy_health = game->enemy_max_health > 0 ?
-        game->enemy_max_health : ENEMY_MAX_HEALTH;
-    int32_t enemy_damage = game->enemy_damage;
-    int32_t enemy_speed = game->enemy_speed;
-    AldVec3 return_position = game->return_position;
-
     memset(game, 0, sizeof(*game));
-
-    game->zone = ALD_ZONE_LOCAL;
-    game->local_zone = local_zone;
-    game->origin_portal = origin_portal;
-    game->encounter_index = encounter_index;
-    game->enemy_max_health = enemy_health;
-    game->enemy_damage = enemy_damage;
-    game->enemy_speed = enemy_speed;
-    game->return_position = return_position;
 
     game->player.position.x = 0;
     game->player.position.y = 0;
@@ -248,8 +226,8 @@ void game_reset(AldGame *game) {
     game->enemy.position.y = 0;
     game->enemy.position.z = ENEMY_START_Z;
     game->enemy.facing = ALD_ANGLE_HALF;
-    game->enemy.health = enemy_health;
-    game->enemy.max_health = enemy_health;
+    game->enemy.health = ENEMY_MAX_HEALTH;
+    game->enemy.max_health = ENEMY_MAX_HEALTH;
     game->enemy.state = ALD_ACTOR_IDLE;
     game->enemy.cooldown = 45;
 
@@ -260,107 +238,10 @@ void game_reset(AldGame *game) {
     update_camera_position(game);
 }
 
-/* Enters the reusable local-zone template with parameters selected by the
- * gate (portal_index >= 0) or road encounter (encounter_index >= 0). */
-static void game_enter_local(AldGame *game, int32_t portal_index,
-                             int32_t encounter_index) {
-    const AldPortal *portal = portal_at_index(portal_index);
-    const AldEncounter *encounter = encounter_at_index(encounter_index);
-    int32_t health = game->player.health;
-    int32_t stamina = game->player.stamina;
-
-    if (encounter_index < 0 || encounter == NULL) {
-        encounter_index = -1;
-        if (portal == NULL) {
-            portal_index = 0;
-            portal = portal_at_index(0);
-        }
-    } else {
-        portal_index = -1;
-    }
-
-    game->local_zone = portal_index;
-    game->origin_portal = portal_index;
-    game->encounter_index = encounter_index;
-    game->enemy_max_health = encounter != NULL ? encounter->health :
-        (portal != NULL ? portal->enemy_health : ENEMY_MAX_HEALTH);
-    game->enemy_damage = encounter != NULL ? encounter->damage :
-        (portal != NULL ? portal->enemy_damage : ENEMY_STRIKE_DAMAGE);
-    game->enemy_speed = encounter != NULL ? encounter->speed :
-        (portal != NULL ? portal->enemy_speed : ENEMY_SPEED);
-
-    game_reset(game);
-    /* Settlements are a safe haven (full vitals); a road encounter carries
-     * whatever wounds the knight already had. */
-    if (encounter_index >= 0) {
-        game->player.health = health > 0 ? health : 1;
-        game->player.stamina = stamina > 0 ? stamina : 0;
-    }
-}
-
-/* Starts a three-phase seamless zone change: fade out, swap zones on the
- * dark frame, then fade the new zone in. */
-void game_begin_transition(AldGame *game, int32_t target_zone,
-                           int32_t portal_index, int32_t encounter_index) {
-    if (game->transition != 0) {
-        return;
-    }
-    if (target_zone == ALD_ZONE_LOCAL && encounter_index >= 0) {
-        /* Remember where to resume on the overworld and keep this wraith
-         * from immediately re-triggering the moment we step back out. */
-        game->return_position = game->player.position;
-        encounter_suppress(encounter_index, ALD_ENCOUNTER_COOLDOWN);
-    }
-    game->transition = 1;
-    game->transition_time = ALD_TRANSITION_FRAMES;
-    game->transition_target = target_zone;
-    game->transition_portal = portal_index;
-    game->transition_encounter = encounter_index;
-}
-
-static void update_transition(AldGame *game) {
-    if (game->transition == 1) {
-        if (game->transition_time > 0) {
-            --game->transition_time;
-        }
-        if (game->transition_time == 0) {
-            if (game->transition_target == ALD_ZONE_OVERWORLD) {
-                if (game->encounter_index >= 0) {
-                    overworld_enter_at(game, game->return_position.x,
-                                       game->return_position.z);
-                } else {
-                    const AldPortal *portal =
-                        portal_at_index(game->origin_portal);
-                    int32_t px = portal != NULL ? ALD_FX(portal->world_x) :
-                        ALD_FX(-48);
-                    int32_t pz = portal != NULL ? ALD_FX(portal->world_z) :
-                        ALD_FX(-64);
-                    /* Arrive just south of the gate, looking north at it. */
-                    overworld_enter_at(game, px, pz + ALD_FX(120));
-                }
-            } else {
-                game_enter_local(game, game->transition_portal,
-                                 game->transition_encounter);
-            }
-            game->transition = 2;
-            game->transition_time = ALD_TRANSITION_FRAMES;
-        }
-        return;
-    }
-    if (game->transition == 2) {
-        if (game->transition_time > 0) {
-            --game->transition_time;
-        }
-        if (game->transition_time == 0) {
-            game->transition = 0;
-        }
-    }
-}
-
 void game_init(AldGame *game) {
     /* The realm crawl is the spine of the game: start on the overworld at
-     * the Alderhelm canonical coordinate.  Every town, harbour and ruin gate
-     * now enters the same reusable local-zone template (Step 2.3). */
+     * the Alderhelm canonical coordinate.  The Outer Gate courtyard arena
+     * remains the local zone the overworld portals into (Step 2.3). */
     memset(game, 0, sizeof(*game));
     overworld_enter(game);
 }
@@ -729,8 +610,7 @@ static void update_enemy(AldGame *game) {
             /* The blow only lands on a target in front of the swing. */
             if (distance <= ENEMY_REACH &&
                 facing_dot(enemy->facing, dx, dz) > 0) {
-                damage_player(game, game->enemy_damage > 0 ?
-                    game->enemy_damage : ENEMY_STRIKE_DAMAGE);
+                damage_player(game, ENEMY_STRIKE_DAMAGE);
             }
             enemy->state = ALD_ACTOR_RECOVER;
             enemy->state_time = ALD_ENEMY_RECOVER;
@@ -754,8 +634,7 @@ static void update_enemy(AldGame *game) {
     }
 
     if (distance > ENEMY_STRIKE_RANGE) {
-        ald_normalize_xz(&dx, &dz, game->enemy_speed > 0 ?
-            game->enemy_speed : ENEMY_SPEED);
+        ald_normalize_xz(&dx, &dz, ENEMY_SPEED);
         enemy->position.x += dx;
         enemy->position.z += dz;
         /* March cadence is distance driven, exactly like the hero's: the
@@ -827,27 +706,13 @@ static void update_soft_lock(AldGame *game, const AldInput *input) {
 void game_update(AldGame *game, const AldInput *input) {
     AldInput frame_input;
 
-    /* Fades freeze simulation for ~1/3 s on either side of the zone swap. */
-    if (game->transition != 0) {
-        update_transition(game);
-        return;
-    }
-
     if (game->zone == ALD_ZONE_OVERWORLD) {
         overworld_update(game, input);
         return;
     }
 
-    /* START, or CROSS before the ruined arch, returns to the realm. */
-    {
-        int64_t dx = ALD_FX(220) - game->player.position.x;
-        int64_t dz = ALD_FX(370) - game->player.position.z;
-        int64_t limit = (int64_t)ALD_EXIT_PROMPT_RADIUS * ALD_EXIT_PROMPT_RADIUS;
-        game->exit_prompt = (dx * dx + dz * dz) < limit;
-    }
-    if (input->pressed & PAD_START ||
-        (game->exit_prompt && (input->pressed & PAD_CROSS))) {
-        game_begin_transition(game, ALD_ZONE_OVERWORLD, -1, -1);
+    if (input->pressed & PAD_START) {
+        game_reset(game);
         return;
     }
 

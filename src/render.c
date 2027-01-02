@@ -17,10 +17,9 @@
 #include "generated/overworld_atlas.h"
 #include "generated/overworld_icons_atlas.h"
 #include "overworld.h"
-#include "portals.h"
 
 #define OT_LENGTH 2048
-#define PACKET_WORDS 49152
+#define PACKET_WORDS 32768
 #define PACKET_BYTES (PACKET_WORDS * 4)
 #define NEAR_CLIP 40
 #define PROJECTION_DISTANCE 240                  /* GTE focal length (H) */
@@ -101,9 +100,7 @@ enum {
     MAT_IRON,
     MAT_CLOTH,
     MAT_ENV_STONE,      /* environment page: ashlar cell */
-    MAT_ENV_ARCH,       /* environment page: arch trim cell */
-    MAT_OW_FOREST,      /* overworld page: forest foliage cell */
-    MAT_OW_ROCK         /* overworld page: rock/scree cell */
+    MAT_ENV_ARCH        /* environment page: arch trim cell */
 };
 
 typedef struct {
@@ -200,25 +197,13 @@ static int32_t profiler_prims_shown;        /* latched: primitives/frame */
 static int32_t gpu_dma_active;              /* previous flip queued GPU DMA */
 static const char *monster_label;
 static char area_banner[48];
-/* Live mist colour: the Grey Wind on the overworld, the gate's own haze in a
- * local zone.  Updated once per frame and used both for the clear colour and
- * distance fog so geometry dissolves seamlessly into the sky. */
-static int32_t mist_r = MIST_R;
-static int32_t mist_g = MIST_G;
-static int32_t mist_b = MIST_B;
-/* Per-region Grey Wind density: fog_gain is 1.12 (256 = normal, 640 = the
- * dense Mournlands haze), fog_cull_far is the chunk cull distance.  Local
- * zones always reset these to their neutral defaults in update_zone_labels(),
- * so the local courtyard fog is unchanged by overworld exploration. */
-static int32_t fog_gain = 256;
-static int32_t fog_cull_far = FOG_FAR;
 
 /* Three 64x64 16-bit textures live in VRAM below the framebuffers.  The
  * hammered-iron and worn-cloth material shares one page: iron uses the left
  * half of the texture and cloth the right half. */
 static const int32_t texture_vram_x[3] = { 320, 384, 448 };
-static uint16_t texture_tpage[6];
-static uint16_t texture_clut[6];
+static uint16_t texture_tpage[4];
+static uint16_t texture_clut[4];
 
 /* 4-bit atlas pages.  Every page is 256x256 texels = 64 VRAM words wide and
  * lives in the right half of VRAM (x = 512..959, y = 0..255), one page per
@@ -243,67 +228,24 @@ static uint16_t icons_tpage;
 static uint16_t icons_clut;
 static uint32_t texture_words[(TEX_SIZE * TEX_SIZE) / 2];
 
-/* Overworld terrain: the 81x81 baked height grid becomes an SVECTOR mesh in
+/* Overworld terrain: the 33x33 baked height grid becomes an SVECTOR mesh in
  * world units; per frame it is gathered chunk-by-chunk (9x9 verts each) and
- * projected with one GTE batch per chunk.  Water tiles instead sample a flat
- * y=0 grid so the sea and Lake Mirrormere stay planar. */
+ * projected with one GTE batch per chunk. */
 #define OW_VERTS (ALD_OW_GRID_N * ALD_OW_GRID_N)
 #define OW_CHUNK_VERTS ((ALD_OW_CHUNK_TILES + 1) * (ALD_OW_CHUNK_TILES + 1))
 static SVECTOR ow_verts[OW_VERTS];
-static SVECTOR ow_flat_verts[OW_VERTS];
 static SVECTOR ow_chunk_verts[OW_CHUNK_VERTS];
-static SVECTOR ow_flat_chunk_verts[OW_CHUNK_VERTS];
 static MeshStyle ow_biome_styles[ALD_OW_BIOME_ASH_BONE + 1];
 static uint32_t ow_sxy[OW_CHUNK_VERTS];
 static int32_t ow_sz[OW_CHUNK_VERTS];
-static uint32_t ow_flat_sxy[OW_CHUNK_VERTS];
-static int32_t ow_flat_sz[OW_CHUNK_VERTS];
 
-/* Baked world foliage, scree and settlement silhouettes, grouped by terrain
- * chunk so the same frustum/fog cull and one GTE batch serve each chunk. */
-#define OW_PROP_MAX_VERTS 12288
-#define OW_PROP_MAX_FACES 8192
-#define OW_PROP_CHUNKS (ALD_OW_CHUNK_N * ALD_OW_CHUNK_N)
-
-typedef struct {
-    int16_t v0;
-    int16_t v1;
-    int16_t v2;
-    int16_t v3;
-    uint8_t sides;
-    uint8_t shade;
-    uint8_t style;
-    uint8_t pad;
-} OwPropFace;
-
-typedef struct {
-    int16_t start_vert;
-    int16_t vert_count;
-    int16_t start_face;
-    int16_t face_count;
-    AldVec3 centre;
-    int32_t radius;
-} OwPropChunk;
-
-static SVECTOR ow_prop_verts[OW_PROP_MAX_VERTS];
-static OwPropFace ow_prop_faces[OW_PROP_MAX_FACES];
-static OwPropChunk ow_prop_chunks[OW_PROP_CHUNKS];
-static uint32_t ow_prop_sxy[OW_PROP_MAX_VERTS];
-static int32_t ow_prop_sz[OW_PROP_MAX_VERTS];
-static int32_t ow_prop_vert_count;
-static int32_t ow_prop_face_count;
-static int32_t ow_prop_current_chunk;
-static MeshStyle ow_prop_styles[6];
-
-static const AldMaterial materials[8] = {
+static const AldMaterial materials[6] = {
     { 0, 0, 63 },   /* MAT_COBBLE: weathered flagstone */
     { 1, 0, 63 },   /* MAT_ASHLAR: dark ashlar brick */
     { 2, 0, 31 },   /* MAT_IRON: hammered iron */
     { 2, 32, 31, 0 },   /* MAT_CLOTH: worn cloth */
     { 3, 128, 63, 0 },  /* MAT_ENV_STONE: environment ashlar */
-    { 3, 0, 63, 64 },   /* MAT_ENV_ARCH: environment arch trim */
-    { 4, 128, 63, 0 },  /* MAT_OW_FOREST: overworld pine/forest cell */
-    { 4, 0, 63, 192 }   /* MAT_OW_ROCK: overworld rock cell */
+    { 3, 0, 63, 64 }    /* MAT_ENV_ARCH: environment arch trim */
 };
 
 /* Quad corners: u is 0 or the material span, v is 0 or 63. */
@@ -621,11 +563,9 @@ static void upload_textures(void) {
         ald_overworld_icons_clut, ALD_OVERWORLD_ICONS_CLUT_X,
         ALD_OVERWORLD_ICONS_CLUT_Y, ALD_OVERWORLD_ICONS_CLUT_COUNT,
         &icons_tpage, &icons_clut);
-    /* Courtyard stonework and overworld props sample the atlas pages. */
+    /* Static courtyard stonework samples the environment page. */
     texture_tpage[3] = env_tpage;
     texture_clut[3] = env_clut;
-    texture_tpage[4] = overworld_tpage;
-    texture_clut[4] = overworld_clut;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -828,7 +768,7 @@ static void fog_shade(
     int32_t b = (base_b * shade) >> 8;
 
     if (distance > FOG_NEAR) {
-        fog = (((distance - FOG_NEAR) >> FOG_SHIFT) * fog_gain) >> 8;
+        fog = (distance - FOG_NEAR) >> FOG_SHIFT;
         if (fog > FOG_MAX) {
             fog = FOG_MAX;
         }
@@ -836,9 +776,9 @@ static void fog_shade(
             fog >>= 2;
         }
     }
-    r += ((mist_r - r) * fog) >> 8;
-    g += ((mist_g - g) * fog) >> 8;
-    b += ((mist_b - b) * fog) >> 8;
+    r += ((MIST_R - r) * fog) >> 8;
+    g += ((MIST_G - g) * fog) >> 8;
+    b += ((MIST_B - b) * fog) >> 8;
     *out_r = (uint8_t)ald_clamp(r, 0, 255);
     *out_g = (uint8_t)ald_clamp(g, 0, 255);
     *out_b = (uint8_t)ald_clamp(b, 0, 255);
@@ -2484,28 +2424,7 @@ static void draw_enemy(const RenderView *view, const AldGame *game) {
     int32_t tint_r = 128;
     int32_t tint_g = 128;
     int32_t tint_b = 128;
-    const int32_t *foe_tint = NULL;
     SpriteCell cell;
-
-    /* Each gate and road encounter shares the sentinel sheet, tinted to its
-     * own undead archetype (Road Warden, Drowned Reaver, Grey Wight, Wraith). */
-    if (game->encounter_index >= 0) {
-        const AldEncounter *encounter =
-            encounter_at_index(game->encounter_index);
-        if (encounter != NULL) {
-            foe_tint = encounter->tint;
-        }
-    } else if (game->local_zone >= 0) {
-        const AldPortal *portal = portal_at_index(game->local_zone);
-        if (portal != NULL) {
-            foe_tint = portal->enemy_tint;
-        }
-    }
-    if (foe_tint != NULL) {
-        tint_r = (tint_r * foe_tint[0]) >> 7;
-        tint_g = (tint_g * foe_tint[1]) >> 7;
-        tint_b = (tint_b * foe_tint[2]) >> 7;
-    }
 
     /* Facing relative to the camera: the sheet has Front, Away and Right
      * views; the left side is the Right view mirrored (UV flip). */
@@ -2663,11 +2582,6 @@ static void build_overworld(void) {
             vertex->vy = (int16_t)(-h);
             vertex->vz = (int16_t)(-ALD_OW_HALF + j * ALD_OW_SPACING);
             vertex->pad = 0;
-            ow_flat_verts[j * ALD_OW_GRID_N + i].vx = vertex->vx;
-            ow_flat_verts[j * ALD_OW_GRID_N + i].vy =
-                (int16_t)(-ALD_OW_WATER_LEVEL);
-            ow_flat_verts[j * ALD_OW_GRID_N + i].vz = vertex->vz;
-            ow_flat_verts[j * ALD_OW_GRID_N + i].pad = 0;
         }
     }
     for (i = 0; i <= ALD_OW_BIOME_ASH_BONE; ++i) {
@@ -2757,7 +2671,6 @@ static void draw_overworld_chunk(
     const uint8_t *cell_col = overworld_tile_cell_col();
     const uint8_t *cell_row = overworld_tile_cell_row();
     const uint8_t *tile_shade = overworld_tile_shade();
-    const uint8_t *chunk_water = overworld_chunk_water();
     int32_t li;
     int32_t lj;
     int32_t k = 0;
@@ -2768,29 +2681,23 @@ static void draw_overworld_chunk(
     centre.z = ALD_FX(-ALD_OW_HALF + (base_y + ALD_OW_CHUNK_TILES / 2) *
         ALD_OW_SPACING);
     view_offset(view, &centre, vc);
-    if (vc[2] < -CULL_BEHIND || vc[2] > fog_cull_far + 120) {
+    if (vc[2] < -CULL_BEHIND || vc[2] > FOG_FAR) {
         return;
     }
-    /* Wide side frustum, plus the chunk half-diagonal (113 units at 20-unit
-     * spacing) so no visible sliver of the chunk is dropped. */
-    if (ald_abs(vc[0]) > vc[2] + CULL_SIDE + 120) {
+    /* Wide side frustum, plus the chunk half-diagonal (about 283 units)
+     * so no visible sliver of the chunk is dropped. */
+    if (ald_abs(vc[0]) > vc[2] + CULL_SIDE + 300) {
         return;
     }
 
     /* Gather the chunk's 9x9 vertices into a contiguous batch. */
     for (lj = 0; lj <= ALD_OW_CHUNK_TILES; ++lj) {
         for (li = 0; li <= ALD_OW_CHUNK_TILES; ++li) {
-            int32_t index = (base_y + lj) * ALD_OW_GRID_N + base_x + li;
-            ow_chunk_verts[k] = ow_verts[index];
-            ow_flat_chunk_verts[k] = ow_flat_verts[index];
-            ++k;
+            ow_chunk_verts[k++] =
+                ow_verts[(base_y + lj) * ALD_OW_GRID_N + base_x + li];
         }
     }
     project_batch(ow_chunk_verts, OW_CHUNK_VERTS, 0, ow_sxy, ow_sz);
-    if (chunk_water[chunk_y * ALD_OW_CHUNK_N + chunk_x]) {
-        project_batch(ow_flat_chunk_verts, OW_CHUNK_VERTS, 0,
-            ow_flat_sxy, ow_flat_sz);
-    }
 
     for (lj = 0; lj < ALD_OW_CHUNK_TILES; ++lj) {
         for (li = 0; li < ALD_OW_CHUNK_TILES; ++li) {
@@ -2804,18 +2711,9 @@ static void draw_overworld_chunk(
             int32_t cell_c = cell_col[tile];
             int32_t cell_r = cell_row[tile];
             int32_t tile_biome = biome[tile];
-            int32_t is_water = tile_biome == ALD_OW_BIOME_WATER_DEEP ||
-                tile_biome == ALD_OW_BIOME_WATER_SHALLOW ||
-                tile_biome == ALD_OW_BIOME_WATER_FOAM;
-            const uint32_t *tile_sxy = is_water ? ow_flat_sxy : ow_sxy;
-            const int32_t *tile_sz = is_water ? ow_flat_sz : ow_sz;
 
-            if (tile_sz[v00] < NEAR_CLIP || tile_sz[v10] < NEAR_CLIP ||
-                tile_sz[v01] < NEAR_CLIP || tile_sz[v11] < NEAR_CLIP) {
-                continue;
-            }
-            if (((tile_sz[v00] + tile_sz[v10] + tile_sz[v01] + tile_sz[v11]) >> 2)
-                > fog_cull_far) {
+            if (ow_sz[v00] < NEAR_CLIP || ow_sz[v10] < NEAR_CLIP ||
+                ow_sz[v01] < NEAR_CLIP || ow_sz[v11] < NEAR_CLIP) {
                 continue;
             }
             if (tile_biome == ALD_OW_BIOME_WATER_FOAM) {
@@ -2825,534 +2723,12 @@ static void draw_overworld_chunk(
                 cell_r = 1;
             }
             if (!emit_terrain_tile(
-                &ow_biome_styles[tile_biome], tile_sxy, tile_sz,
+                &ow_biome_styles[tile_biome], ow_sxy, ow_sz,
                 v00, v10, v01, v11, tile_shade[tile], cell_c, cell_r
             )) {
                 return;
             }
         }
-    }
-}
-
-/* ------------------------------------------------------------------------ */
-/* Baked overworld foliage, scree & settlement silhouettes (Step 2.2)       */
-/* ------------------------------------------------------------------------ */
-
-enum {
-    OPS_TRUNK = 0,      /* timber trunk / branch */
-    OPS_PINE,           /* textured pine canopy */
-    OPS_DEAD,           /* Mournlands dead wood */
-    OPS_ROCK,           /* scree boulders */
-    OPS_HALL,           /* settlement ashlar hall */
-    OPS_ROOF,           /* slate gable roof */
-    OPS_COUNT
-};
-
-/* Builder state for the chunk currently being baked (init time only). */
-static int32_t ow_prop_start_vert;
-static int32_t ow_prop_start_face;
-static int32_t ow_prop_min[3];
-static int32_t ow_prop_max[3];
-
-static void ow_prop_begin_chunk(int32_t cx, int32_t cy) {
-    int32_t a;
-    ow_prop_current_chunk = cy * ALD_OW_CHUNK_N + cx;
-    ow_prop_start_vert = ow_prop_vert_count;
-    ow_prop_start_face = ow_prop_face_count;
-    ow_prop_chunks[ow_prop_current_chunk].vert_count = 0;
-    ow_prop_chunks[ow_prop_current_chunk].face_count = 0;
-    for (a = 0; a < 3; ++a) {
-        ow_prop_min[a] = 32000;
-        ow_prop_max[a] = -32000;
-    }
-}
-
-static void ow_prop_end_chunk(void) {
-    OwPropChunk *chunk = &ow_prop_chunks[ow_prop_current_chunk];
-    int32_t vert_count = ow_prop_vert_count - ow_prop_start_vert;
-    int32_t centre[3];
-    int32_t radius = 0;
-    int32_t i;
-    int32_t a;
-
-    if (vert_count <= 0) {
-        return;
-    }
-    chunk->start_vert = (int16_t)ow_prop_start_vert;
-    chunk->vert_count = (int16_t)vert_count;
-    chunk->start_face = (int16_t)ow_prop_start_face;
-    chunk->face_count = (int16_t)(ow_prop_face_count - ow_prop_start_face);
-    for (a = 0; a < 3; ++a) {
-        centre[a] = (ow_prop_min[a] + ow_prop_max[a]) / 2;
-    }
-    chunk->centre.x = ALD_FX(centre[0]);
-    chunk->centre.y = ALD_FX(centre[1]);
-    chunk->centre.z = ALD_FX(centre[2]);
-    for (i = 0; i < vert_count; ++i) {
-        const SVECTOR *vertex = &ow_prop_verts[ow_prop_start_vert + i];
-        int32_t coords[3];
-        int32_t dx;
-        int32_t dy;
-        int32_t dz;
-        int32_t d;
-        coords[0] = vertex->vx;
-        coords[1] = vertex->vy;
-        coords[2] = vertex->vz;
-        for (a = 0; a < 3; ++a) {
-            if (coords[a] < ow_prop_min[a]) {
-                ow_prop_min[a] = coords[a];
-            }
-            if (coords[a] > ow_prop_max[a]) {
-                ow_prop_max[a] = coords[a];
-            }
-        }
-        dx = vertex->vx - centre[0];
-        dy = vertex->vy - centre[1];
-        dz = vertex->vz - centre[2];
-        d = (int32_t)ald_isqrt((uint32_t)(dx * dx + dy * dy + dz * dz));
-        if (d > radius) {
-            radius = d;
-        }
-    }
-    chunk->radius = radius + 8;
-}
-
-/* Bakes one axis-aligned tapered prism standing on `ground_y` (world units,
- * negative Y up).  Top ring uses tx/tz, bottom ring bx/bz. */
-static void ow_prop_add_prism(
-    int32_t cx, int32_t ground_y, int32_t cz,
-    int32_t tx, int32_t tz, int32_t bx, int32_t bz, int32_t hy,
-    int32_t style
-) {
-    int32_t cy = ground_y - hy;
-    int32_t start;
-    int32_t i;
-    int32_t f;
-    int32_t coords[3];
-    int32_t a;
-
-    if (ow_prop_vert_count + 8 > OW_PROP_MAX_VERTS ||
-        ow_prop_face_count + 6 > OW_PROP_MAX_FACES) {
-        return;
-    }
-    start = ow_prop_vert_count;
-    ow_prop_verts[start + 0].vx = -tx; ow_prop_verts[start + 0].vy = -hy; ow_prop_verts[start + 0].vz = -tz;
-    ow_prop_verts[start + 1].vx =  tx; ow_prop_verts[start + 1].vy = -hy; ow_prop_verts[start + 1].vz = -tz;
-    ow_prop_verts[start + 2].vx =  bx; ow_prop_verts[start + 2].vy =  hy; ow_prop_verts[start + 2].vz = -bz;
-    ow_prop_verts[start + 3].vx = -bx; ow_prop_verts[start + 3].vy =  hy; ow_prop_verts[start + 3].vz = -bz;
-    ow_prop_verts[start + 4].vx = -tx; ow_prop_verts[start + 4].vy = -hy; ow_prop_verts[start + 4].vz =  tz;
-    ow_prop_verts[start + 5].vx =  tx; ow_prop_verts[start + 5].vy = -hy; ow_prop_verts[start + 5].vz =  tz;
-    ow_prop_verts[start + 6].vx =  bx; ow_prop_verts[start + 6].vy =  hy; ow_prop_verts[start + 6].vz =  bz;
-    ow_prop_verts[start + 7].vx = -bx; ow_prop_verts[start + 7].vy =  hy; ow_prop_verts[start + 7].vz =  bz;
-    for (i = 0; i < 8; ++i) {
-        ow_prop_verts[start + i].pad = 0;
-        ow_prop_verts[start + i].vx = (int16_t)(ow_prop_verts[start + i].vx + cx);
-        ow_prop_verts[start + i].vy = (int16_t)(ow_prop_verts[start + i].vy + cy);
-        ow_prop_verts[start + i].vz = (int16_t)(ow_prop_verts[start + i].vz + cz);
-        coords[0] = ow_prop_verts[start + i].vx;
-        coords[1] = ow_prop_verts[start + i].vy;
-        coords[2] = ow_prop_verts[start + i].vz;
-        for (a = 0; a < 3; ++a) {
-            if (coords[a] < ow_prop_min[a]) {
-                ow_prop_min[a] = coords[a];
-            }
-            if (coords[a] > ow_prop_max[a]) {
-                ow_prop_max[a] = coords[a];
-            }
-        }
-    }
-    ow_prop_vert_count += 8;
-    for (f = 0; f < 6; ++f) {
-        OwPropFace *face = &ow_prop_faces[ow_prop_face_count++];
-        face->v0 = (int16_t)(start + box_faces[f].v0);
-        face->v1 = (int16_t)(start + box_faces[f].v1);
-        face->v2 = (int16_t)(start + box_faces[f].v2);
-        face->v3 = (int16_t)(start + box_faces[f].v3);
-        face->sides = box_faces[f].sides;
-        face->shade = box_faces[f].shade;
-        face->style = (uint8_t)style;
-        face->pad = 0;
-    }
-}
-
-static int32_t ow_prop_near_marker(int32_t wx, int32_t wz, int32_t radius) {
-    const AldOverworldMarker *markers = overworld_markers();
-    int32_t i;
-    int32_t limit = radius * radius;
-
-    for (i = 0; i < ALD_OW_SETTLEMENT_COUNT; ++i) {
-        int32_t dx = wx - markers[i].world_x;
-        int32_t dz = wz - markers[i].world_z;
-        if (dx * dx + dz * dz < limit) {
-            return 1;
-        }
-    }
-    for (i = 0; i < ALD_OW_RUIN_COUNT; ++i) {
-        int32_t k = ALD_OW_SETTLEMENT_COUNT + i;
-        int32_t dx = wx - markers[k].world_x;
-        int32_t dz = wz - markers[k].world_z;
-        if (dx * dx + dz * dz < limit) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* Builds the realm's 3D silhouettes once: stratified deterministic pines,
- * Mournland dead trees, mountain scree and one ashlar hall per settlement.
- * Everything is world-space static geometry, grouped by terrain chunk. */
-static void build_overworld_props(void) {
-    const AldOverworldMarker *markers = overworld_markers();
-    const uint8_t *biome = overworld_tile_biome();
-    int32_t cx;
-    int32_t cy;
-    int32_t u;
-    int32_t v;
-    int32_t i;
-
-    ow_prop_styles[OPS_TRUNK] = make_style(MAT_ENV_STONE, 86, 76, 66, 0, BIAS_NONE);
-    ow_prop_styles[OPS_PINE] = make_style(MAT_OW_FOREST, 76, 102, 74, 0, BIAS_NONE);
-    ow_prop_styles[OPS_DEAD] = make_style(MAT_ENV_STONE, 78, 68, 64, 0, BIAS_NONE);
-    ow_prop_styles[OPS_ROCK] = make_style(MAT_OW_ROCK, 112, 110, 106, 0, BIAS_NONE);
-    ow_prop_styles[OPS_HALL] = make_style(MAT_ENV_STONE, 132, 126, 120, 0, BIAS_NONE);
-    ow_prop_styles[OPS_ROOF] = make_style(MAT_OW_ROCK, 84, 80, 82, 0, BIAS_NONE);
-    ow_prop_vert_count = 0;
-    ow_prop_face_count = 0;
-
-    for (cy = 0; cy < ALD_OW_CHUNK_N; ++cy) {
-        for (cx = 0; cx < ALD_OW_CHUNK_N; ++cx) {
-            int32_t trees = 0;
-            int32_t rocks = 0;
-            ow_prop_begin_chunk(cx, cy);
-
-            for (v = 0; v < 4; ++v) {
-                for (u = 0; u < 4; ++u) {
-                    uint32_t h1 = tex_hash(cx * 4 + u, cy * 4 + v, 41286);
-                    uint32_t h2 = tex_hash(cx * 4 + u, cy * 4 + v, 41287);
-                    uint32_t h3 = tex_hash(cx * 4 + u, cy * 4 + v, 41288);
-                    int32_t wx = -ALD_OW_HALF +
-                        (cx * ALD_OW_CHUNK_TILES + u * 2) * ALD_OW_SPACING +
-                        (int32_t)(h1 & 31u);
-                    int32_t wz = -ALD_OW_HALF +
-                        (cy * ALD_OW_CHUNK_TILES + v * 2) * ALD_OW_SPACING +
-                        (int32_t)((h1 >> 5) & 31u);
-                    int32_t ax = (wx + ALD_OW_HALF) / ALD_OW_ATLAS_SCALE;
-                    int32_t az = (wz + ALD_OW_HALF) / ALD_OW_ATLAS_SCALE;
-                    int32_t ground = overworld_height_at(ALD_FX(wx), ALD_FX(wz));
-                    int32_t tile_x = (wx + ALD_OW_HALF) / ALD_OW_SPACING;
-                    int32_t tile_y = (wz + ALD_OW_HALF) / ALD_OW_SPACING;
-                    int32_t tile_biome;
-                    int32_t mourn = ax > 62 && az > 74;
-                    int32_t mountain = ax > 58 && az < 32;
-                    int32_t keep;
-
-                    if (tile_x < 0) {
-                        tile_x = 0;
-                    } else if (tile_x >= ALD_OW_TILE_N) {
-                        tile_x = ALD_OW_TILE_N - 1;
-                    }
-                    if (tile_y < 0) {
-                        tile_y = 0;
-                    } else if (tile_y >= ALD_OW_TILE_N) {
-                        tile_y = ALD_OW_TILE_N - 1;
-                    }
-                    tile_biome = biome[tile_y * ALD_OW_TILE_N + tile_x];
-                    if (tile_biome != ALD_OW_BIOME_FOREST &&
-                        tile_biome != ALD_OW_BIOME_GRASS &&
-                        tile_biome != ALD_OW_BIOME_ASH) {
-                        continue;
-                    }
-                    if (ground < 4 || trees >= 10 ||
-                        overworld_road_near(wx, wz, 26) ||
-                        ow_prop_near_marker(wx, wz, 55)) {
-                        continue;
-                    }
-                    keep = tile_biome == ALD_OW_BIOME_FOREST ? 228 :
-                        mourn ? 64 : mountain ? 18 : 52;
-                    if ((h2 & 255u) >= (uint32_t)keep) {
-                        continue;
-                    }
-                    if (mourn || tile_biome == ALD_OW_BIOME_ASH) {
-                        int32_t th = 70 + (int32_t)(h3 & 31u);
-                        ow_prop_add_prism(wx, -ground, wz, 5, 5, 7, 7, th, OPS_DEAD);
-                        ow_prop_add_prism(wx + 10, -ground - th * 2 / 3, wz,
-                            3, 3, 3, 3, 12, OPS_DEAD);
-                    } else {
-                        int32_t th = 90 + (int32_t)(h3 & 63u);
-                        ow_prop_add_prism(wx, -ground, wz, 5, 5, 7, 7, th / 2, OPS_TRUNK);
-                        ow_prop_add_prism(wx, -ground - th, wz,
-                            4, 4, 20, 20, th / 2 + 20, OPS_PINE);
-                    }
-                    ++trees;
-                }
-            }
-
-            /* Scree and mountain boulders on a sparser 2x2 jitter grid. */
-            for (v = 0; v < 2; ++v) {
-                for (u = 0; u < 2; ++u) {
-                    uint32_t h1 = tex_hash(cx * 2 + u + 200, cy * 2 + v + 200, 41301);
-                    uint32_t h2 = tex_hash(cx * 2 + u + 200, cy * 2 + v + 200, 41302);
-                    int32_t wx = -ALD_OW_HALF +
-                        (cx * ALD_OW_CHUNK_TILES + u * 4) * ALD_OW_SPACING +
-                        (int32_t)(h1 & 63u);
-                    int32_t wz = -ALD_OW_HALF +
-                        (cy * ALD_OW_CHUNK_TILES + v * 4) * ALD_OW_SPACING +
-                        (int32_t)((h1 >> 6) & 63u);
-                    int32_t ax = (wx + ALD_OW_HALF) / ALD_OW_ATLAS_SCALE;
-                    int32_t az = (wz + ALD_OW_HALF) / ALD_OW_ATLAS_SCALE;
-                    int32_t ground = overworld_height_at(ALD_FX(wx), ALD_FX(wz));
-                    int32_t keep = (ax > 58 && az < 32) ? 140 : (az > 74 ? 64 : 38);
-                    int32_t size;
-
-                    if (ground < 4 || rocks >= 4 ||
-                        overworld_road_near(wx, wz, 24) ||
-                        ow_prop_near_marker(wx, wz, 48) ||
-                        (h2 & 255u) >= (uint32_t)keep) {
-                        continue;
-                    }
-                    size = 12 + (int32_t)(h2 & 15u);
-                    ow_prop_add_prism(wx, -ground, wz,
-                        size / 2, size / 2, size, size, size / 2 + 6, OPS_ROCK);
-                    ++rocks;
-                }
-            }
-
-            /* One miniature ashlar hall + slate roof per canonical settlement,
-             * set just north of its gate so the 3D gate reads as the entrance.
-             * Baked inside its own chunk so vertex ranges stay contiguous. */
-            for (i = 0; i < ALD_OW_SETTLEMENT_COUNT; ++i) {
-                int32_t sx = markers[i].world_x;
-                int32_t sz = markers[i].world_z - 55;
-                int32_t ground;
-                int32_t chunk_x = (markers[i].world_x + ALD_OW_HALF) /
-                    (ALD_OW_CHUNK_TILES * ALD_OW_SPACING);
-                int32_t chunk_y = (markers[i].world_z + ALD_OW_HALF) /
-                    (ALD_OW_CHUNK_TILES * ALD_OW_SPACING);
-                if (chunk_x != cx || chunk_y != cy) {
-                    continue;
-                }
-                ground = overworld_height_at(ALD_FX(sx), ALD_FX(sz));
-                ow_prop_add_prism(sx, -ground, sz,
-                    22, 16, 24, 18, 32, OPS_HALL);
-                ow_prop_add_prism(sx, -ground - 64, sz,
-                    2, 2, 27, 21, 18, OPS_ROOF);
-                if (i == 0 || i == 1 || i == 2 || i == 5 || i == 11) {
-                    /* Capital, gate-towns, stronghold, Velmora: towers. */
-                    ow_prop_add_prism(sx - 34, -ground, sz,
-                        9, 9, 10, 10, 52, OPS_HALL);
-                    ow_prop_add_prism(sx + 34, -ground, sz,
-                        9, 9, 10, 10, 52, OPS_HALL);
-                }
-            }
-            ow_prop_end_chunk();
-        }
-    }
-}
-
-/* Per-frame prop render: cull each baked chunk by its bounding sphere and
- * region fog, project all its vertices in one gte_rtpt batch, then emit its
- * faces as single POLY_FT4/POLY_F3 primitives. */
-static void draw_overworld_props(const RenderView *view) {
-    MATRIX mv;
-    int32_t chunk_index;
-
-    make_view_matrix(view, &mv);
-    for (chunk_index = 0; chunk_index < OW_PROP_CHUNKS; ++chunk_index) {
-        const OwPropChunk *chunk = &ow_prop_chunks[chunk_index];
-        int32_t centre[3];
-        int32_t face_index;
-
-        if (chunk->vert_count == 0) {
-            continue;
-        }
-        view_offset(view, &chunk->centre, centre);
-        if (centre[2] < -CULL_BEHIND - chunk->radius ||
-            centre[2] > fog_cull_far + chunk->radius ||
-            ald_abs(centre[0]) > centre[2] + CULL_SIDE + chunk->radius) {
-            continue;
-        }
-        gte_SetRotMatrix(&mv);
-        gte_SetTransMatrix(&mv);
-        project_batch(&ow_prop_verts[chunk->start_vert], chunk->vert_count,
-            chunk->start_vert, ow_prop_sxy, ow_prop_sz);
-
-        for (face_index = 0; face_index < chunk->face_count; ++face_index) {
-            const OwPropFace *face =
-                &ow_prop_faces[chunk->start_face + face_index];
-            const MeshStyle *style = &ow_prop_styles[face->style];
-            const AldMaterial *mat = &materials[style->material];
-            int32_t indices[4];
-            int32_t count = face->sides == 3 ? 3 : 4;
-            int32_t in_front = 0;
-            int32_t j;
-            int32_t ok = 1;
-
-            indices[0] = face->v0;
-            indices[1] = face->v1;
-            indices[2] = face->v2;
-            indices[3] = face->v3;
-            for (j = 0; j < count; ++j) {
-                if (ow_prop_sz[indices[j]] >= NEAR_CLIP) {
-                    ++in_front;
-                }
-            }
-            if (in_front == count) {
-                if (count == 4) {
-                    ok = emit_projected_quad(
-                        style, 0, mat, ow_prop_sxy, ow_prop_sz,
-                        indices[0], indices[1], indices[2], indices[3],
-                        face->shade
-                    );
-                } else {
-                    ok = emit_projected_triangle(
-                        style, 0, mat, ow_prop_sxy, ow_prop_sz,
-                        indices, 0, 1, 2, face->shade
-                    );
-                }
-            } else if (in_front > 0) {
-                ok = emit_clipped_face(
-                    style, 0, mat, &mv, ow_prop_verts, indices, count,
-                    face->shade
-                );
-            } else {
-                continue;
-            }
-            if (!ok) {
-                return;
-            }
-        }
-    }
-}
-
-/* ------------------------------------------------------------------------ */
-/* Overworld gates & roaming encounters (Step 2.3)                          */
-/* ------------------------------------------------------------------------ */
-
-/* One gothic ashlar entry gate (two towers, arch-trim lintel, battlement cap,
- * glowing keystone and Far Lantern flame) at each canonical portal coordinate.
- * Built from 5 prisms + 1 billboard, frustum-culled before any GTE work. */
-static void draw_overworld_gates(const RenderView *view, const AldGame *game) {
-    RenderContext *context = &renderer;
-    MeshStyle stone = make_style(MAT_ENV_STONE, 118, 112, 116, 0, BIAS_NONE);
-    MeshStyle arch = make_style(MAT_ENV_ARCH, 126, 118, 116, 0, BIAS_NONE);
-    MeshStyle cap = make_style(MAT_ENV_STONE, 134, 126, 124, 0, BIAS_NONE);
-    int32_t i;
-
-    for (i = 0; i < portal_count(); ++i) {
-        const AldPortal *portal = portal_at_index(i);
-        AldVec3 base;
-        AldVec3 flame;
-        SpriteCell cell;
-        int32_t vc[3];
-        int32_t ground_y;
-        int32_t pulse;
-        int32_t dist;
-
-        if (portal == NULL) {
-            continue;
-        }
-        base.x = ALD_FX(portal->world_x);
-        base.z = ALD_FX(portal->world_z);
-        base.y = ALD_FX(-overworld_height_at(base.x, base.z));
-        view_offset(view, &base, vc);
-        if (vc[2] < -60 || vc[2] > FOG_FAR ||
-            ald_abs(vc[0]) > vc[2] + CULL_SIDE + 100) {
-            continue;
-        }
-        ground_y = ALD_TO_UNITS(base.y);
-
-        /* Ashlar towers flanking a 50-unit opening. */
-        draw_prism(view, portal->world_x - 40, ground_y - 60,
-            portal->world_z, 0, 0, 0, 15, 16, 15, 16, 60, stone);
-        draw_prism(view, portal->world_x + 40, ground_y - 60,
-            portal->world_z, 0, 0, 0, 15, 16, 15, 16, 60, stone);
-        /* Arch-trim lintel and crenellated cap. */
-        draw_prism(view, portal->world_x, ground_y - 126,
-            portal->world_z, 0, 0, 0, 64, 14, 64, 14, 10, arch);
-        draw_prism(view, portal->world_x, ground_y - 142,
-            portal->world_z, 0, 0, 0, 68, 16, 68, 16, 5, cap);
-
-        /* The keystone brightens as the knight approaches and CROSS lights up. */
-        pulse = (game->portal_index == i) ? 255 :
-            (160 + (int32_t)((game->frame >> 3) & 31));
-        draw_box(view, portal->world_x, ground_y - 126,
-            portal->world_z - 18, 0, 0, 0, 7, 9, 7,
-            GLOW((portal->gate_tint[0] * pulse) >> 8,
-                 (portal->gate_tint[1] * pulse) >> 8,
-                 (portal->gate_tint[2] * pulse) >> 8));
-
-        if (vc[2] < 1200) {
-            flame.x = base.x;
-            flame.y = base.y - ALD_FX(150);
-            flame.z = base.z;
-            sprite_cell_set(
-                &cell, fx_tpage, fx_clut,
-                ALD_FX_CELL_U(ALD_FX_COL_FLAME0 + ((game->frame >> 2) & 3)),
-                ALD_FX_CELL_V(ALD_FX_ROW_FLAME),
-                ALD_FX_CELL_W, ALD_FX_CELL_H
-            );
-            draw_billboard(view, &flame, 16, 38, &cell, 0,
-                portal->gate_tint[0], portal->gate_tint[1],
-                portal->gate_tint[2], BIAS_EFFECT);
-        }
-
-        dist = ald_length_xz(
-            base.x - view->eye.x, base.z - view->eye.z) >> 12;
-        if (dist < 380) {
-            int32_t sx;
-            int32_t sy;
-            if (project_point(view, &base, 180, &sx, &sy)) {
-                draw_text(context,
-                    sx - text_width(portal->name) / 2, sy,
-                    HUD_TEXT_SLOT, portal->name);
-            }
-        }
-    }
-}
-
-/* Wraiths pacing the canonical roads.  They share the sentinel atlas with an
- * undead tint and pull the knight into a local encounter on contact. */
-static void draw_overworld_encounters(const RenderView *view,
-                                      const AldGame *game) {
-    int32_t i;
-
-    for (i = 0; i < encounter_count(); ++i) {
-        const AldEncounter *encounter = encounter_at_index(i);
-        AldVec3 base;
-        SpriteCell cell;
-        int32_t vc[3];
-        int32_t ex;
-        int32_t ez;
-        int32_t frame;
-        int32_t suppressed;
-
-        if (encounter == NULL) {
-            continue;
-        }
-        encounter_position(encounter, game->frame, &ex, &ez);
-        base.x = ex;
-        base.z = ez;
-        base.y = ALD_FX(-overworld_height_at(ex, ez));
-        view_offset(view, &base, vc);
-        if (vc[2] < -40 || vc[2] > FOG_FAR ||
-            ald_abs(vc[0]) > vc[2] + CULL_SIDE) {
-            continue;
-        }
-        frame = ALD_ENEMY_FRAME(ALD_ENEMY_ROW_FRONT,
-            ((game->frame + i * 9) >> 4) & 1 ?
-                ALD_ENEMY_COL_MARCH_RIGHT : ALD_ENEMY_COL_IDLE_FRONT);
-        sprite_cell_set(
-            &cell, enemy_tpage[ald_enemy_frame_page[frame]], enemy_clut,
-            (int32_t)ald_enemy_frame_u[frame] + ALD_ENEMY_CONTENT_U,
-            (int32_t)ald_enemy_frame_v[frame] + ALD_ENEMY_CONTENT_V,
-            ALD_ENEMY_CONTENT_W, ALD_ENEMY_CONTENT_H
-        );
-        suppressed = encounter_suppressed(i);
-        draw_billboard(view, &base, 26, 92, &cell, 0,
-            suppressed ? (encounter->tint[0] >> 1) : encounter->tint[0],
-            suppressed ? (encounter->tint[1] >> 1) : encounter->tint[1],
-            suppressed ? (encounter->tint[2] >> 1) : encounter->tint[2],
-            BIAS_NONE);
     }
 }
 
@@ -3387,15 +2763,6 @@ static void draw_overworld_markers(const RenderView *view) {
             ALD_OVERWORLD_ICONS_CELL_V(ALD_OVERWORLD_ICONS_ROW_ICON),
             ALD_OVERWORLD_ICONS_CELL_W, ALD_OVERWORLD_ICONS_CELL_H
         );
-        /* A gate marker's crest hovers above the arch instead of filling it. */
-        if (portal_at_atlas(marker->atlas_x, marker->atlas_y) != NULL) {
-            AldVec3 crest = base;
-            crest.y -= ALD_FX(140);
-            draw_billboard(view, &crest, 22, 54, &cell, 0,
-                128, 128, 128, BIAS_NONE);
-            /* The gate itself names the place. */
-            continue;
-        }
         draw_billboard(view, &base, 30, 74, &cell, 0,
             128, 128, 128, BIAS_NONE);
 
@@ -3429,9 +2796,6 @@ static void draw_overworld(const RenderView *view, const AldGame *game) {
             draw_overworld_chunk(view, game, chunk_x, chunk_y);
         }
     }
-    draw_overworld_props(view);
-    draw_overworld_encounters(view, game);
-    draw_overworld_gates(view, game);
     draw_overworld_markers(view);
 }
 
@@ -3573,22 +2937,6 @@ static void draw_ui_art(
     }
     poly->tpage = ui_tpage;
     poly->clut = ui_clut;
-}
-
-/* Gothic interaction prompt: dark backing in slot 2, thin gold border in
- * slot 1, text last in slot 0 (see the HUD ordering rule in WORK.md). */
-static void draw_prompt_panel(const char *prompt) {
-    RenderContext *context = &renderer;
-    int32_t width = text_width(prompt) + 20;
-    int32_t x = ALD_SCREEN_W / 2 - width / 2;
-    int32_t y = 200;
-
-    draw_tile(context, x, y, width, 16, HUD_BACK_SLOT, 12, 14, 22);
-    draw_tile(context, x, y, width, 1, HUD_FILL_SLOT, 142, 126, 64);
-    draw_tile(context, x, y + 15, width, 1, HUD_FILL_SLOT, 142, 126, 64);
-    draw_tile(context, x, y, 1, 16, HUD_FILL_SLOT, 142, 126, 64);
-    draw_tile(context, x + width - 1, y, 1, 16, HUD_FILL_SLOT, 142, 126, 64);
-    draw_text(context, x + 10, y + 4, HUD_TEXT_SLOT, prompt);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -3796,24 +3144,6 @@ static void render_map_overlay(const AldGame *game) {
         int32_t py = map_y + (markers[i].atlas_y * map_px) / 100;
         draw_icon(px - 5, py - 5, 11, 11, markers[i].icon);
     }
-    /* Gold frames mark the four interactive gates (including the Gullhaven
-     * berth, which has no settlement marker of its own). */
-    for (i = 0; i < portal_count(); ++i) {
-        const AldPortal *portal = portal_at_index(i);
-        int32_t px;
-        int32_t py;
-        int32_t gold;
-        if (portal == NULL) {
-            continue;
-        }
-        px = map_x + (portal->atlas_x * map_px) / 100;
-        py = map_y + (portal->atlas_y * map_px) / 100;
-        gold = ((game->frame >> 3) & 1) ? 226 : 142;
-        draw_overlay_tile(context, px - 7, py - 7, 15, 1, gold, 130, 48);
-        draw_overlay_tile(context, px - 7, py + 7, 15, 1, gold, 130, 48);
-        draw_overlay_tile(context, px - 7, py - 7, 1, 15, gold, 130, 48);
-        draw_overlay_tile(context, px + 7, py - 7, 1, 15, gold, 130, 48);
-    }
 
     /* The knight: a blinking gold diamond with a dark rim. */
     overworld_atlas_of(game->player.position.x, game->player.position.z,
@@ -3858,8 +3188,8 @@ static void render_map_overlay(const AldGame *game) {
         draw_text(context, lx + 147, 201, HUD_TEXT_SLOT, "RUINS");
     }
 
-    draw_text(context, text_center_x("GOLD: GATES  START: CLOSE MAP"), 215,
-        HUD_TEXT_SLOT, "GOLD: GATES  START: CLOSE MAP");
+    draw_text(context, text_center_x("START: CLOSE MAP"), 215,
+        HUD_TEXT_SLOT, "START: CLOSE MAP");
 }
 
 static void render_overworld_hud(const AldGame *game) {
@@ -3895,20 +3225,6 @@ static void render_overworld_hud(const AldGame *game) {
 
     if (game->map_open) {
         render_map_overlay(game);
-    } else if (game->transition == 0) {
-        if (game->portal_index >= 0) {
-            const AldPortal *portal = portal_at_index(game->portal_index);
-            if (portal != NULL) {
-                char prompt[40];
-                strcpy(prompt, "CROSS: ENTER ");
-                strcat(prompt, portal->name);
-                draw_prompt_panel(prompt);
-            }
-        } else if (!banner_show) {
-            draw_text(context,
-                text_center_x("START: MAP  CROSS: ENTER GATES"), 222,
-                HUD_TEXT_SLOT, "START: MAP  CROSS: ENTER GATES");
-        }
     }
 }
 
@@ -3982,15 +3298,6 @@ static void render_hud(const RenderView *view, const AldGame *game) {
     if (player->state == ALD_ACTOR_DEAD) {
         draw_text(context, text_center_x("YOU DIED"), 110, HUD_TEXT_SLOT,
             "YOU DIED");
-    }
-    if (game->transition == 0) {
-        if (game->exit_prompt) {
-            draw_prompt_panel("CROSS: RETURN TO REALM");
-        } else {
-            draw_text(context,
-                text_center_x("START: RETURN TO REALM"), 222,
-                HUD_TEXT_SLOT, "START: RETURN TO REALM");
-        }
     }
 }
 
@@ -4067,116 +3374,25 @@ int32_t render_profiler_prims(void) {
     return profiler_prims_shown;
 }
 
-/* Selects the zone banner, monster label and Grey Wind mist colour for the
- * active place (a canonical gate, a road encounter, or the realm itself). */
-/* Per-region Grey Wind palette and fog density, tuned from the testbuild's
- * OW_REGION_FOG: open Crownlands haze, cold sea mist, claustrophobic
- * Thornwood, smoky Ashen Marches and the choking Mournlands. */
-typedef struct {
-    const char *name;
-    int32_t mist[3];
-    int32_t gain;               /* 1.12 fog ramp multiplier */
-    int32_t cull;               /* chunk cull distance, world units */
-} OwRegionFog;
+/* Area name comes from the lore data, upper-cased for the debug font. */
+static void build_area_banner(void) {
+    static const char suffix[] = " - OUTER GATE";
+    const char *town = alderich_lore_town_name("alderhelm");
+    size_t length = 0;
+    size_t k;
 
-static const OwRegionFog OW_REGION_FOG[] = {
-    { "Crownlands",      { 30, 37, 51 }, 256, 2400 },
-    { "Stormreach",      { 31, 47, 64 }, 320, 2100 },
-    { "Ashen Marches",   { 44, 36, 40 }, 340, 2000 },
-    { "Thornwood",       { 23, 40, 35 }, 480, 1600 },
-    { "Lake Mirrormere", { 31, 51, 64 }, 380, 1900 },
-    { "Mournlands",      { 40, 39, 51 }, 640, 1300 }
-};
-#define OW_REGION_FOG_COUNT (int32_t)(sizeof(OW_REGION_FOG) / sizeof(OW_REGION_FOG[0]))
-
-static void update_zone_labels(const AldGame *game) {
-    const char *banner = NULL;
-    const char *monster = NULL;
-    const int32_t *mist = NULL;
-
-    if (game->zone == ALD_ZONE_LOCAL && game->encounter_index >= 0) {
-        const AldEncounter *encounter =
-            encounter_at_index(game->encounter_index);
-        if (encounter != NULL) {
-            banner = encounter->banner;
-            monster = encounter->name;
-            mist = encounter->mist;
+    while (town[length] != '\0' && length < 24) {
+        char c = town[length];
+        if (c >= 'a' && c <= 'z') {
+            c = (char)(c - 32);
         }
-    } else if (game->zone == ALD_ZONE_LOCAL) {
-        const AldPortal *portal = portal_at_index(game->local_zone);
-        if (portal == NULL) {
-            portal = portal_at_index(0);
-        }
-        if (portal != NULL) {
-            banner = portal->banner;
-            monster = portal->enemy_name;
-            mist = portal->mist;
-        }
+        area_banner[length] = c;
+        ++length;
     }
-    if (banner == NULL) {
-        banner = "THE REALM OF ALDERICH";
+    for (k = 0; suffix[k] != '\0' && length < sizeof(area_banner) - 1; ++k) {
+        area_banner[length++] = suffix[k];
     }
-    if (monster == NULL) {
-        monster = alderich_lore_monster_name_or("hollow-dummy", "HOLLOW SENTINEL");
-    }
-    monster_label = monster;
-    strncpy(area_banner, banner, sizeof(area_banner) - 1);
-    area_banner[sizeof(area_banner) - 1] = '\0';
-
-    mist_r = mist != NULL ? mist[0] : MIST_R;
-    mist_g = mist != NULL ? mist[1] : MIST_G;
-    mist_b = mist != NULL ? mist[2] : MIST_B;
-    fog_gain = 256;
-    fog_cull_far = 2400;
-    if (game->zone == ALD_ZONE_OVERWORLD) {
-        const char *region = overworld_region_near(
-            game->player.position.x, game->player.position.z);
-        if (region != NULL) {
-            int32_t r;
-            for (r = 0; r < OW_REGION_FOG_COUNT; ++r) {
-                if (strncmp(region, OW_REGION_FOG[r].name,
-                        (size_t)strlen(OW_REGION_FOG[r].name)) == 0) {
-                    mist_r = OW_REGION_FOG[r].mist[0];
-                    mist_g = OW_REGION_FOG[r].mist[1];
-                    mist_b = OW_REGION_FOG[r].mist[2];
-                    fog_gain = OW_REGION_FOG[r].gain;
-                    fog_cull_far = OW_REGION_FOG[r].cull;
-                    break;
-                }
-            }
-        }
-    }
-    setRGB0(&renderer.buffers[renderer.active].draw,
-        (uint8_t)mist_r, (uint8_t)mist_g, (uint8_t)mist_b);
-}
-
-/* Full-screen dithered curtain for seamless zone changes: each extra
- * semi-transparent TILE in slot 1 darkens the world by half while leaving the
- * slot 0 profiler/HUD text readable throughout the fade. */
-static void draw_fade_veil(const AldGame *game) {
-    RenderContext *context = &renderer;
-    int32_t layers;
-    int32_t i;
-
-    if (game->transition == 0) {
-        return;
-    }
-    layers = (game->transition == 1 ?
-        ALD_TRANSITION_FRAMES - game->transition_time :
-        game->transition_time) >> 2;
-    for (i = 0; i < layers; ++i) {
-        TILE *tile = (TILE *)allocate_primitive(
-            context, HUD_FILL_SLOT, sizeof(TILE)
-        );
-        if (tile == NULL) {
-            break;
-        }
-        setTile(tile);
-        setSemiTrans(tile, 1);
-        setXY0(tile, 0, 0);
-        setWH(tile, ALD_SCREEN_W, ALD_SCREEN_H);
-        setRGB0(tile, 6, 7, 11);
-    }
+    area_banner[length] = '\0';
 }
 
 void render_init(void) {
@@ -4212,7 +3428,6 @@ void render_init(void) {
     build_static_courtyard();
     overworld_bake();
     build_overworld();
-    build_overworld_props();
 
     /* HBlank scanline profiler: Root Counter 1 counts scanlines, target
      * 0xFFFF (never reached: it is reset every frame), IRQ mode.  Started
@@ -4226,9 +3441,9 @@ void render_init(void) {
     profiler_prims_shown = 0;
     gpu_dma_active = 0;
 
-    strcpy(area_banner, "THE REALM OF ALDERICH");
+    build_area_banner();
     /* The lore names the encounter; fall back if the data lacks the entry. */
-    monster_label = alderich_lore_monster_name_or("hollow-dummy", "HOLLOW SENTINEL");
+    monster_label = alderich_lore_monster_name_or("hollow-dummy", "Hollow Sentinel");
 
     PutDrawEnv(&renderer.buffers[0].draw);
     SetDispMask(1);
@@ -4236,14 +3451,12 @@ void render_init(void) {
 
 void render_draw(const AldGame *game) {
     RenderView view;
-    update_zone_labels(game);
     make_view(&view, &game->camera_eye, &game->camera_target);
     if (game->zone == ALD_ZONE_OVERWORLD) {
         draw_overworld(&view, game);
         draw_shadow(&view, &game->player.position, 30);
         draw_player(&view, game);
         render_hud(&view, game);
-        draw_fade_veil(game);
         flip_buffers();
         return;
     }
@@ -4258,6 +3471,5 @@ void render_draw(const AldGame *game) {
         draw_hit_spark(&view, game);
     }
     render_hud(&view, game);
-    draw_fade_veil(game);
     flip_buffers();
 }

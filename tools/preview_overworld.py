@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 from build_atlases import write_rgb_png  # noqa: E402
 
-GRID_N = 81
-TILE_N = 80
+GRID_N = 33
+TILE_N = 32
 MARKER_COUNT = 23
 SETTLEMENT_COUNT = 16
 SCALE = 8
@@ -58,7 +58,6 @@ static inline int32_t icos(int32_t angle) {
 STUB_PSXPAD_H = """\
 #ifndef STUB_PSXPAD_H
 #define STUB_PSXPAD_H
-#define PAD_CROSS   (1 << 0)
 #define PAD_UP      (1 << 12)
 #define PAD_DOWN    (1 << 13)
 #define PAD_LEFT    (1 << 14)
@@ -71,14 +70,7 @@ STUB_PSXPAD_H = """\
 HARNESS_C = """\
 #include <stdio.h>
 #include "overworld.h"
-#include "portals.h"
 #include "world_atlas.h"
-
-/* Host-only stub: the bake preview does not run the combat/transition loop. */
-void game_begin_transition(AldGame *game, int32_t target_zone,
-                           int32_t portal_index, int32_t encounter_index) {
-    (void)game; (void)target_zone; (void)portal_index; (void)encounter_index;
-}
 
 int main(void) {
     int i, j, k;
@@ -130,7 +122,6 @@ def run_bake() -> tuple[list[list[int]], list[list[int]], list[tuple]]:
                 "-o", str(binary),
                 str(tmp_path / "harness.c"),
                 str(ROOT / "src" / "overworld.c"),
-                str(ROOT / "src" / "portals.c"),
                 str(ROOT / "src" / "ald_math.c"),
                 str(ROOT / "src" / "world_atlas.c"),
                 "-lm",
@@ -169,7 +160,7 @@ def main() -> None:
     flat_heights = [h for row in heights for h in row]
     print("min height %d, max height %d" % (min(flat_heights), max(flat_heights)))
     for atlas_x, atlas_y, wx, wz, name in markers[:SETTLEMENT_COUNT]:
-        h = heights[(wz + 800) // 20][(wx + 800) // 20]
+        h = heights[(wz + 800) // 50][(wx + 800) // 50]
         print("%-28s atlas(%3d,%3d) world(%5d,%5d) h=%4d %s" %
               (name, atlas_x, atlas_y, wx, wz, h,
                "WATER!" if h <= 0 else "ok"))
