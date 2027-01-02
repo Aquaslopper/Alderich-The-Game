@@ -8,6 +8,7 @@
 #include <string.h>
 #include <psxpad.h>
 #include "overworld.h"
+#include "portals.h"
 #include "world_atlas.h"
 #include "ald_math.h"
 
@@ -728,6 +729,12 @@ void overworld_enter(AldGame *game) {
     int32_t ax = alderhelm != NULL ? alderhelm->atlas_x : 47;
     int32_t az = alderhelm != NULL ? alderhelm->atlas_y : 46;
 
+    overworld_enter_at(game,
+        ALD_FX((ax - 50) * ALD_OW_ATLAS_SCALE),
+        ALD_FX(((az + 3) - 50) * ALD_OW_ATLAS_SCALE));
+}
+
+void overworld_enter_at(AldGame *game, int32_t x_fixed, int32_t z_fixed) {
     game->zone = ALD_ZONE_OVERWORLD;
     game->lock_on = 0;
     game->hitstop = 0;
@@ -738,10 +745,20 @@ void overworld_enter(AldGame *game) {
     game->frame = 0;
     game->player_moving = 0;
     game->map_open = 0;
+    game->local_zone = -1;
+    game->origin_portal = -1;
+    game->encounter_index = -1;
+    game->portal_index = -1;
+    game->exit_prompt = 0;
+    game->transition = 0;
+    game->transition_time = 0;
+    game->transition_target = ALD_ZONE_OVERWORLD;
+    game->transition_portal = -1;
+    game->transition_encounter = -1;
 
     memset(&game->player, 0, sizeof(game->player));
-    game->player.position.x = ALD_FX((ax - 50) * ALD_OW_ATLAS_SCALE);
-    game->player.position.z = ALD_FX(((az + 3) - 50) * ALD_OW_ATLAS_SCALE);
+    game->player.position.x = x_fixed;
+    game->player.position.z = z_fixed;
     game->player.position.y =
         ALD_FX(-overworld_height_at(game->player.position.x,
                                     game->player.position.z));
@@ -913,6 +930,28 @@ void overworld_update(AldGame *game, const AldInput *input) {
     /* Stand on the terrain surface. */
     player->position.y =
         ALD_FX(-overworld_height_at(player->position.x, player->position.z));
+
+    /* Step 2.3: interactive gate prompt and roaming road encounters.  A gate
+     * always wins over a road wraith so the player can enter a town in peace. */
+    encounter_tick();
+    game->portal_index = portal_nearest(
+        player->position.x, player->position.z, ALD_PORTAL_PROMPT_RADIUS);
+    if (!game->map_open && game->portal_index >= 0 &&
+        (input->pressed & PAD_CROSS)) {
+        game_begin_transition(game, ALD_ZONE_LOCAL, game->portal_index, -1);
+        ow_update_camera(game);
+        return;
+    }
+    if (!game->map_open && game->portal_index < 0) {
+        int32_t hitch = encounter_nearest(
+            player->position.x, player->position.z,
+            ALD_ENCOUNTER_TRIGGER_RADIUS, game->frame);
+        if (hitch >= 0) {
+            game_begin_transition(game, ALD_ZONE_LOCAL, -1, hitch);
+            ow_update_camera(game);
+            return;
+        }
+    }
 
     ow_update_camera(game);
 }

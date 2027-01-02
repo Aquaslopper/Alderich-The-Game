@@ -58,6 +58,7 @@ static inline int32_t icos(int32_t angle) {
 STUB_PSXPAD_H = """\
 #ifndef STUB_PSXPAD_H
 #define STUB_PSXPAD_H
+#define PAD_CROSS   (1 << 0)
 #define PAD_UP      (1 << 12)
 #define PAD_DOWN    (1 << 13)
 #define PAD_LEFT    (1 << 14)
@@ -70,7 +71,14 @@ STUB_PSXPAD_H = """\
 HARNESS_C = """\
 #include <stdio.h>
 #include "overworld.h"
+#include "portals.h"
 #include "world_atlas.h"
+
+/* Host-only stub: the bake preview does not run the combat/transition loop. */
+void game_begin_transition(AldGame *game, int32_t target_zone,
+                           int32_t portal_index, int32_t encounter_index) {
+    (void)game; (void)target_zone; (void)portal_index; (void)encounter_index;
+}
 
 int main(void) {
     int i, j, k;
@@ -122,6 +130,7 @@ def run_bake() -> tuple[list[list[int]], list[list[int]], list[tuple]]:
                 "-o", str(binary),
                 str(tmp_path / "harness.c"),
                 str(ROOT / "src" / "overworld.c"),
+                str(ROOT / "src" / "portals.c"),
                 str(ROOT / "src" / "ald_math.c"),
                 str(ROOT / "src" / "world_atlas.c"),
                 "-lm",

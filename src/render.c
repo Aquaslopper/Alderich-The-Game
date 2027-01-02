@@ -17,6 +17,7 @@
 #include "generated/overworld_atlas.h"
 #include "generated/overworld_icons_atlas.h"
 #include "overworld.h"
+#include "portals.h"
 
 #define OT_LENGTH 2048
 #define PACKET_WORDS 32768
@@ -197,6 +198,12 @@ static int32_t profiler_prims_shown;        /* latched: primitives/frame */
 static int32_t gpu_dma_active;              /* previous flip queued GPU DMA */
 static const char *monster_label;
 static char area_banner[48];
+/* Live mist colour: the Grey Wind on the overworld, the gate's own haze in a
+ * local zone.  Updated once per frame and used both for the clear colour and
+ * distance fog so geometry dissolves seamlessly into the sky. */
+static int32_t mist_r = MIST_R;
+static int32_t mist_g = MIST_G;
+static int32_t mist_b = MIST_B;
 
 /* Three 64x64 16-bit textures live in VRAM below the framebuffers.  The
  * hammered-iron and worn-cloth material shares one page: iron uses the left
@@ -776,9 +783,9 @@ static void fog_shade(
             fog >>= 2;
         }
     }
-    r += ((MIST_R - r) * fog) >> 8;
-    g += ((MIST_G - g) * fog) >> 8;
-    b += ((MIST_B - b) * fog) >> 8;
+    r += ((mist_r - r) * fog) >> 8;
+    g += ((mist_g - g) * fog) >> 8;
+    b += ((mist_b - b) * fog) >> 8;
     *out_r = (uint8_t)ald_clamp(r, 0, 255);
     *out_g = (uint8_t)ald_clamp(g, 0, 255);
     *out_b = (uint8_t)ald_clamp(b, 0, 255);
@@ -2424,7 +2431,28 @@ static void draw_enemy(const RenderView *view, const AldGame *game) {
     int32_t tint_r = 128;
     int32_t tint_g = 128;
     int32_t tint_b = 128;
+    const int32_t *foe_tint = NULL;
     SpriteCell cell;
+
+    /* Each gate and road encounter shares the sentinel sheet, tinted to its
+     * own undead archetype (Road Warden, Drowned Reaver, Grey Wight, Wraith). */
+    if (game->encounter_index >= 0) {
+        const AldEncounter *encounter =
+            encounter_at_index(game->encounter_index);
+        if (encounter != NULL) {
+            foe_tint = encounter->tint;
+        }
+    } else if (game->local_zone >= 0) {
+        const AldPortal *portal = portal_at_index(game->local_zone);
+        if (portal != NULL) {
+            foe_tint = portal->enemy_tint;
+        }
+    }
+    if (foe_tint != NULL) {
+        tint_r = (tint_r * foe_tint[0]) >> 7;
+        tint_g = (tint_g * foe_tint[1]) >> 7;
+        tint_b = (tint_b * foe_tint[2]) >> 7;
+    }
 
     /* Facing relative to the camera: the sheet has Front, Away and Right
      * views; the left side is the Right view mirrored (UV flip). */
@@ -2732,6 +2760,138 @@ static void draw_overworld_chunk(
     }
 }
 
+/* ------------------------------------------------------------------------ */
+/* Overworld gates & roaming encounters (Step 2.3)                          */
+/* ------------------------------------------------------------------------ */
+
+/* One gothic ashlar entry gate (two towers, arch-trim lintel, battlement cap,
+ * glowing keystone and Far Lantern flame) at each canonical portal coordinate.
+ * Built from 5 prisms + 1 billboard, frustum-culled before any GTE work. */
+static void draw_overworld_gates(const RenderView *view, const AldGame *game) {
+    RenderContext *context = &renderer;
+    MeshStyle stone = make_style(MAT_ENV_STONE, 118, 112, 116, 0, BIAS_NONE);
+    MeshStyle arch = make_style(MAT_ENV_ARCH, 126, 118, 116, 0, BIAS_NONE);
+    MeshStyle cap = make_style(MAT_ENV_STONE, 134, 126, 124, 0, BIAS_NONE);
+    int32_t i;
+
+    for (i = 0; i < portal_count(); ++i) {
+        const AldPortal *portal = portal_at_index(i);
+        AldVec3 base;
+        AldVec3 flame;
+        SpriteCell cell;
+        int32_t vc[3];
+        int32_t ground_y;
+        int32_t pulse;
+        int32_t dist;
+
+        if (portal == NULL) {
+            continue;
+        }
+        base.x = ALD_FX(portal->world_x);
+        base.z = ALD_FX(portal->world_z);
+        base.y = ALD_FX(-overworld_height_at(base.x, base.z));
+        view_offset(view, &base, vc);
+        if (vc[2] < -60 || vc[2] > FOG_FAR ||
+            ald_abs(vc[0]) > vc[2] + CULL_SIDE + 100) {
+            continue;
+        }
+        ground_y = ALD_TO_UNITS(base.y);
+
+        /* Ashlar towers flanking a 50-unit opening. */
+        draw_prism(view, portal->world_x - 40, ground_y - 60,
+            portal->world_z, 0, 0, 0, 15, 16, 15, 16, 60, stone);
+        draw_prism(view, portal->world_x + 40, ground_y - 60,
+            portal->world_z, 0, 0, 0, 15, 16, 15, 16, 60, stone);
+        /* Arch-trim lintel and crenellated cap. */
+        draw_prism(view, portal->world_x, ground_y - 126,
+            portal->world_z, 0, 0, 0, 64, 14, 64, 14, 10, arch);
+        draw_prism(view, portal->world_x, ground_y - 142,
+            portal->world_z, 0, 0, 0, 68, 16, 68, 16, 5, cap);
+
+        /* The keystone brightens as the knight approaches and CROSS lights up. */
+        pulse = (game->portal_index == i) ? 255 :
+            (160 + (int32_t)((game->frame >> 3) & 31));
+        draw_box(view, portal->world_x, ground_y - 126,
+            portal->world_z - 18, 0, 0, 0, 7, 9, 7,
+            GLOW((portal->gate_tint[0] * pulse) >> 8,
+                 (portal->gate_tint[1] * pulse) >> 8,
+                 (portal->gate_tint[2] * pulse) >> 8));
+
+        if (vc[2] < 1200) {
+            flame.x = base.x;
+            flame.y = base.y - ALD_FX(150);
+            flame.z = base.z;
+            sprite_cell_set(
+                &cell, fx_tpage, fx_clut,
+                ALD_FX_CELL_U(ALD_FX_COL_FLAME0 + ((game->frame >> 2) & 3)),
+                ALD_FX_CELL_V(ALD_FX_ROW_FLAME),
+                ALD_FX_CELL_W, ALD_FX_CELL_H
+            );
+            draw_billboard(view, &flame, 16, 38, &cell, 0,
+                portal->gate_tint[0], portal->gate_tint[1],
+                portal->gate_tint[2], BIAS_EFFECT);
+        }
+
+        dist = ald_length_xz(
+            base.x - view->eye.x, base.z - view->eye.z) >> 12;
+        if (dist < 380) {
+            int32_t sx;
+            int32_t sy;
+            if (project_point(view, &base, 180, &sx, &sy)) {
+                draw_text(context,
+                    sx - text_width(portal->name) / 2, sy,
+                    HUD_TEXT_SLOT, portal->name);
+            }
+        }
+    }
+}
+
+/* Wraiths pacing the canonical roads.  They share the sentinel atlas with an
+ * undead tint and pull the knight into a local encounter on contact. */
+static void draw_overworld_encounters(const RenderView *view,
+                                      const AldGame *game) {
+    int32_t i;
+
+    for (i = 0; i < encounter_count(); ++i) {
+        const AldEncounter *encounter = encounter_at_index(i);
+        AldVec3 base;
+        SpriteCell cell;
+        int32_t vc[3];
+        int32_t ex;
+        int32_t ez;
+        int32_t frame;
+        int32_t suppressed;
+
+        if (encounter == NULL) {
+            continue;
+        }
+        encounter_position(encounter, game->frame, &ex, &ez);
+        base.x = ex;
+        base.z = ez;
+        base.y = ALD_FX(-overworld_height_at(ex, ez));
+        view_offset(view, &base, vc);
+        if (vc[2] < -40 || vc[2] > FOG_FAR ||
+            ald_abs(vc[0]) > vc[2] + CULL_SIDE) {
+            continue;
+        }
+        frame = ALD_ENEMY_FRAME(ALD_ENEMY_ROW_FRONT,
+            ((game->frame + i * 9) >> 4) & 1 ?
+                ALD_ENEMY_COL_MARCH_RIGHT : ALD_ENEMY_COL_IDLE_FRONT);
+        sprite_cell_set(
+            &cell, enemy_tpage[ald_enemy_frame_page[frame]], enemy_clut,
+            (int32_t)ald_enemy_frame_u[frame] + ALD_ENEMY_CONTENT_U,
+            (int32_t)ald_enemy_frame_v[frame] + ALD_ENEMY_CONTENT_V,
+            ALD_ENEMY_CONTENT_W, ALD_ENEMY_CONTENT_H
+        );
+        suppressed = encounter_suppressed(i);
+        draw_billboard(view, &base, 26, 92, &cell, 0,
+            suppressed ? (encounter->tint[0] >> 1) : encounter->tint[0],
+            suppressed ? (encounter->tint[1] >> 1) : encounter->tint[1],
+            suppressed ? (encounter->tint[2] >> 1) : encounter->tint[2],
+            BIAS_NONE);
+    }
+}
+
 /* Canonical settlement/ruin icons standing on their atlas coordinates. */
 static void draw_overworld_markers(const RenderView *view) {
     RenderContext *context = &renderer;
@@ -2763,6 +2923,15 @@ static void draw_overworld_markers(const RenderView *view) {
             ALD_OVERWORLD_ICONS_CELL_V(ALD_OVERWORLD_ICONS_ROW_ICON),
             ALD_OVERWORLD_ICONS_CELL_W, ALD_OVERWORLD_ICONS_CELL_H
         );
+        /* A gate marker's crest hovers above the arch instead of filling it. */
+        if (portal_at_atlas(marker->atlas_x, marker->atlas_y) != NULL) {
+            AldVec3 crest = base;
+            crest.y -= ALD_FX(140);
+            draw_billboard(view, &crest, 22, 54, &cell, 0,
+                128, 128, 128, BIAS_NONE);
+            /* The gate itself names the place. */
+            continue;
+        }
         draw_billboard(view, &base, 30, 74, &cell, 0,
             128, 128, 128, BIAS_NONE);
 
@@ -2796,6 +2965,8 @@ static void draw_overworld(const RenderView *view, const AldGame *game) {
             draw_overworld_chunk(view, game, chunk_x, chunk_y);
         }
     }
+    draw_overworld_encounters(view, game);
+    draw_overworld_gates(view, game);
     draw_overworld_markers(view);
 }
 
@@ -2937,6 +3108,22 @@ static void draw_ui_art(
     }
     poly->tpage = ui_tpage;
     poly->clut = ui_clut;
+}
+
+/* Gothic interaction prompt: dark backing in slot 2, thin gold border in
+ * slot 1, text last in slot 0 (see the HUD ordering rule in WORK.md). */
+static void draw_prompt_panel(const char *prompt) {
+    RenderContext *context = &renderer;
+    int32_t width = text_width(prompt) + 20;
+    int32_t x = ALD_SCREEN_W / 2 - width / 2;
+    int32_t y = 200;
+
+    draw_tile(context, x, y, width, 16, HUD_BACK_SLOT, 12, 14, 22);
+    draw_tile(context, x, y, width, 1, HUD_FILL_SLOT, 142, 126, 64);
+    draw_tile(context, x, y + 15, width, 1, HUD_FILL_SLOT, 142, 126, 64);
+    draw_tile(context, x, y, 1, 16, HUD_FILL_SLOT, 142, 126, 64);
+    draw_tile(context, x + width - 1, y, 1, 16, HUD_FILL_SLOT, 142, 126, 64);
+    draw_text(context, x + 10, y + 4, HUD_TEXT_SLOT, prompt);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -3144,6 +3331,24 @@ static void render_map_overlay(const AldGame *game) {
         int32_t py = map_y + (markers[i].atlas_y * map_px) / 100;
         draw_icon(px - 5, py - 5, 11, 11, markers[i].icon);
     }
+    /* Gold frames mark the four interactive gates (including the Gullhaven
+     * berth, which has no settlement marker of its own). */
+    for (i = 0; i < portal_count(); ++i) {
+        const AldPortal *portal = portal_at_index(i);
+        int32_t px;
+        int32_t py;
+        int32_t gold;
+        if (portal == NULL) {
+            continue;
+        }
+        px = map_x + (portal->atlas_x * map_px) / 100;
+        py = map_y + (portal->atlas_y * map_px) / 100;
+        gold = ((game->frame >> 3) & 1) ? 226 : 142;
+        draw_overlay_tile(context, px - 7, py - 7, 15, 1, gold, 130, 48);
+        draw_overlay_tile(context, px - 7, py + 7, 15, 1, gold, 130, 48);
+        draw_overlay_tile(context, px - 7, py - 7, 1, 15, gold, 130, 48);
+        draw_overlay_tile(context, px + 7, py - 7, 1, 15, gold, 130, 48);
+    }
 
     /* The knight: a blinking gold diamond with a dark rim. */
     overworld_atlas_of(game->player.position.x, game->player.position.z,
@@ -3188,8 +3393,8 @@ static void render_map_overlay(const AldGame *game) {
         draw_text(context, lx + 147, 201, HUD_TEXT_SLOT, "RUINS");
     }
 
-    draw_text(context, text_center_x("START: CLOSE MAP"), 215,
-        HUD_TEXT_SLOT, "START: CLOSE MAP");
+    draw_text(context, text_center_x("GOLD: GATES  START: CLOSE MAP"), 215,
+        HUD_TEXT_SLOT, "GOLD: GATES  START: CLOSE MAP");
 }
 
 static void render_overworld_hud(const AldGame *game) {
@@ -3225,6 +3430,20 @@ static void render_overworld_hud(const AldGame *game) {
 
     if (game->map_open) {
         render_map_overlay(game);
+    } else if (game->transition == 0) {
+        if (game->portal_index >= 0) {
+            const AldPortal *portal = portal_at_index(game->portal_index);
+            if (portal != NULL) {
+                char prompt[40];
+                strcpy(prompt, "CROSS: ENTER ");
+                strcat(prompt, portal->name);
+                draw_prompt_panel(prompt);
+            }
+        } else if (!banner_show) {
+            draw_text(context,
+                text_center_x("START: MAP  CROSS: ENTER GATES"), 222,
+                HUD_TEXT_SLOT, "START: MAP  CROSS: ENTER GATES");
+        }
     }
 }
 
@@ -3298,6 +3517,15 @@ static void render_hud(const RenderView *view, const AldGame *game) {
     if (player->state == ALD_ACTOR_DEAD) {
         draw_text(context, text_center_x("YOU DIED"), 110, HUD_TEXT_SLOT,
             "YOU DIED");
+    }
+    if (game->transition == 0) {
+        if (game->exit_prompt) {
+            draw_prompt_panel("CROSS: RETURN TO REALM");
+        } else {
+            draw_text(context,
+                text_center_x("START: RETURN TO REALM"), 222,
+                HUD_TEXT_SLOT, "START: RETURN TO REALM");
+        }
     }
 }
 
@@ -3374,25 +3602,76 @@ int32_t render_profiler_prims(void) {
     return profiler_prims_shown;
 }
 
-/* Area name comes from the lore data, upper-cased for the debug font. */
-static void build_area_banner(void) {
-    static const char suffix[] = " - OUTER GATE";
-    const char *town = alderich_lore_town_name("alderhelm");
-    size_t length = 0;
-    size_t k;
+/* Selects the zone banner, monster label and Grey Wind mist colour for the
+ * active place (a canonical gate, a road encounter, or the realm itself). */
+static void update_zone_labels(const AldGame *game) {
+    const char *banner = NULL;
+    const char *monster = NULL;
+    const int32_t *mist = NULL;
 
-    while (town[length] != '\0' && length < 24) {
-        char c = town[length];
-        if (c >= 'a' && c <= 'z') {
-            c = (char)(c - 32);
+    if (game->zone == ALD_ZONE_LOCAL && game->encounter_index >= 0) {
+        const AldEncounter *encounter =
+            encounter_at_index(game->encounter_index);
+        if (encounter != NULL) {
+            banner = encounter->banner;
+            monster = encounter->name;
+            mist = encounter->mist;
         }
-        area_banner[length] = c;
-        ++length;
+    } else if (game->zone == ALD_ZONE_LOCAL) {
+        const AldPortal *portal = portal_at_index(game->local_zone);
+        if (portal == NULL) {
+            portal = portal_at_index(0);
+        }
+        if (portal != NULL) {
+            banner = portal->banner;
+            monster = portal->enemy_name;
+            mist = portal->mist;
+        }
     }
-    for (k = 0; suffix[k] != '\0' && length < sizeof(area_banner) - 1; ++k) {
-        area_banner[length++] = suffix[k];
+    if (banner == NULL) {
+        banner = "THE REALM OF ALDERICH";
     }
-    area_banner[length] = '\0';
+    if (monster == NULL) {
+        monster = alderich_lore_monster_name_or("hollow-dummy", "HOLLOW SENTINEL");
+    }
+    monster_label = monster;
+    strncpy(area_banner, banner, sizeof(area_banner) - 1);
+    area_banner[sizeof(area_banner) - 1] = '\0';
+
+    mist_r = mist != NULL ? mist[0] : MIST_R;
+    mist_g = mist != NULL ? mist[1] : MIST_G;
+    mist_b = mist != NULL ? mist[2] : MIST_B;
+    setRGB0(&renderer.buffers[renderer.active].draw,
+        (uint8_t)mist_r, (uint8_t)mist_g, (uint8_t)mist_b);
+}
+
+/* Full-screen dithered curtain for seamless zone changes: each extra
+ * semi-transparent TILE in slot 1 darkens the world by half while leaving the
+ * slot 0 profiler/HUD text readable throughout the fade. */
+static void draw_fade_veil(const AldGame *game) {
+    RenderContext *context = &renderer;
+    int32_t layers;
+    int32_t i;
+
+    if (game->transition == 0) {
+        return;
+    }
+    layers = (game->transition == 1 ?
+        ALD_TRANSITION_FRAMES - game->transition_time :
+        game->transition_time) >> 2;
+    for (i = 0; i < layers; ++i) {
+        TILE *tile = (TILE *)allocate_primitive(
+            context, HUD_FILL_SLOT, sizeof(TILE)
+        );
+        if (tile == NULL) {
+            break;
+        }
+        setTile(tile);
+        setSemiTrans(tile, 1);
+        setXY0(tile, 0, 0);
+        setWH(tile, ALD_SCREEN_W, ALD_SCREEN_H);
+        setRGB0(tile, 6, 7, 11);
+    }
 }
 
 void render_init(void) {
@@ -3441,9 +3720,9 @@ void render_init(void) {
     profiler_prims_shown = 0;
     gpu_dma_active = 0;
 
-    build_area_banner();
+    strcpy(area_banner, "THE REALM OF ALDERICH");
     /* The lore names the encounter; fall back if the data lacks the entry. */
-    monster_label = alderich_lore_monster_name_or("hollow-dummy", "Hollow Sentinel");
+    monster_label = alderich_lore_monster_name_or("hollow-dummy", "HOLLOW SENTINEL");
 
     PutDrawEnv(&renderer.buffers[0].draw);
     SetDispMask(1);
@@ -3451,12 +3730,14 @@ void render_init(void) {
 
 void render_draw(const AldGame *game) {
     RenderView view;
+    update_zone_labels(game);
     make_view(&view, &game->camera_eye, &game->camera_target);
     if (game->zone == ALD_ZONE_OVERWORLD) {
         draw_overworld(&view, game);
         draw_shadow(&view, &game->player.position, 30);
         draw_player(&view, game);
         render_hud(&view, game);
+        draw_fade_veil(game);
         flip_buffers();
         return;
     }
@@ -3471,5 +3752,6 @@ void render_draw(const AldGame *game) {
         draw_hit_spark(&view, game);
     }
     render_hud(&view, game);
+    draw_fade_veil(game);
     flip_buffers();
 }

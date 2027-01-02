@@ -50,8 +50,10 @@
 - [x] **Step 2.2 — Overworld Terrain Atlas & Heightmap Renderer (`ZONE_OVERWORLD`):**
   - Create a 256×256 4-bit **Overworld Terrain Atlas** (grassland, cobblestone roads, coast/sea water, dark forest, mountain rock, Mournlands ash) + miniature landmark icons (towers, villages, ruin arches).
   - Build a streaming/chunked 3D PS1 overworld heightmap renderer (`src/overworld.c`) mapped to the canonical coordinates from `Aquaslopper/Alderich`, complete with Grey Wind distance fog, compass/minimap coordinates on HUD (`SELECT` or `START` map overlay), and road paths connecting settlements.
-- [ ] **Step 2.3 — Overworld Encounters & Seamless Zone Entry:**
-  - Place interactive entry portals/gates at the canonical coordinates of **Alderhelm**, **Hearthcross**, **Gullhaven**, and **Velmora** on the overworld so walking up to a landmark prompts `CROSS: ENTER <NAME>` and transitions cleanly into a local zone.
+- [x] **Step 2.3 — Overworld Encounters & Seamless Zone Entry:**
+  - `src/portals.c/.h` defines four interactive ashlar gates at canonical coordinates: **Alderhelm** (47,46), **Hearthcross** (45,53), **Gullhaven** (22,57 — the Grey Gull berth on the Stormreach coast for the Far Shore port at Erathor L(17,50)/W(237,60)), and **Velmora** (42,86). Each gate is drawn as 5 pre-styled prisms plus an animated Far Lantern flame and is highlighted with a pulsing gold frame on the START realm map.
+  - Walking within `ALD_PORTAL_PROMPT_RADIUS` prompts `CROSS: ENTER <NAME>` in a gothic HUD panel; CROSS starts a 20-frame semi-transparent fade curtain into the single reusable local-zone template (`ALD_ZONE_LOCAL`), parameterized by portal (banner, Grey Wind mist, foe stats/tint). START or CROSS at the courtyard arch fades back to the realm just south of the gate.
+  - Eight canonical road-midpoint **Wraith** encounters (`data/upstream/monsters.json`) pace the roads as tinted 2.5D billboards; contact begins a local encounter and returns the knight to the exact overworld spot with a 10-second cooldown.
 
 ### Phase 3: Settlements & Villages (Repeatable Village Template)
 - [ ] **Step 3.1 — Village Architecture Atlas & Reusable Settlement Builder (`ZONE_SETTLEMENT`):**

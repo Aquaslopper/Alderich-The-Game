@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "ald_math.h"
 #include "game.h"
+#include "portals.h"
 
 /* ---------------------------------------------------------------------------
  * The Alderich overworld: a streaming, chunked 3D heightmap of the canonical
@@ -106,9 +107,13 @@ typedef struct {
  * once from render_init(); safe to call again to rebuild (idempotent). */
 void overworld_bake(void);
 
-/* Enters the overworld: player stands at the alderhelm canonical coordinate,
- * facing north; zone set to ALD_ZONE_OVERWORLD; map closed. */
+/* Enters the overworld at Alderhelm's canonical coordinate, facing north;
+ * zone set to ALD_ZONE_OVERWORLD; map closed. */
 void overworld_enter(AldGame *game);
+
+/* Enters the overworld at a specific 1.19.12 world position, used when a
+ * local zone or road encounter returns the knight to the realm. */
+void overworld_enter_at(AldGame *game, int32_t x_fixed, int32_t z_fixed);
 
 /* Per-frame overworld simulation (movement, camera, map toggle, marker
  * walking bounds).  Replaces the arena update entirely while in the zone. */
@@ -138,11 +143,5 @@ void overworld_atlas_of(int32_t x_fixed, int32_t z_fixed,
 /* Region name of the nearest settlement to the given world position
  * (nearest by squared distance; ties broken by table order). */
 const char *overworld_region_near(int32_t x_fixed, int32_t z_fixed);
-
-/* The zone identifiers stored in AldGame.zone. */
-enum {
-    ALD_ZONE_OUTER_GATE = 0,
-    ALD_ZONE_OVERWORLD = 1
-};
 
 #endif /* ALDERICH_OVERWORLD_H */
