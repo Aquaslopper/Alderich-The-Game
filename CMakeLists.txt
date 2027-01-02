@@ -19,6 +19,9 @@ file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS
 file(GLOB ALDERICH_LORE_INPUTS CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/data/*.json"
 )
+file(GLOB ALDERICH_UPSTREAM_INPUTS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/upstream/*.json"
+)
 
 # Generate a build-tree copy for the compiler.  The checked-in header under
 # src/generated is also kept so the source remains inspectable without Python.
@@ -42,10 +45,32 @@ else()
     message(WARNING "Python 3 not found; using the checked-in lore header")
 endif()
 
+# Compiles the canonical upstream world snapshot (data/upstream/*.json) into
+# fixed-size settlement/landmark/ruin lookup tables.
+set(ALDERICH_WORLD_BUILD_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/world_atlas_data.h")
+if(ALDERICH_PYTHON3)
+    add_custom_command(
+        OUTPUT "${ALDERICH_WORLD_BUILD_HEADER}"
+        COMMAND "${ALDERICH_PYTHON3}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/sync_alderich.py"
+                compile
+                --data-dir "${CMAKE_CURRENT_SOURCE_DIR}/data/upstream"
+                --output "${ALDERICH_WORLD_BUILD_HEADER}"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/sync_alderich.py"
+            ${ALDERICH_UPSTREAM_INPUTS}
+        COMMENT "Compiling canonical Alderich world atlas into C tables"
+        VERBATIM
+    )
+    add_custom_target(alderich_world_data DEPENDS "${ALDERICH_WORLD_BUILD_HEADER}")
+else()
+    message(WARNING "Python 3 not found; using the checked-in world atlas header")
+endif()
+
 # Generates alderich.exe (bootable directly in PCSX-Redux).
 psn00bsdk_add_executable(alderich STATIC ${SOURCES})
 if(ALDERICH_PYTHON3)
-    add_dependencies(alderich alderich_lore_data)
+    add_dependencies(alderich alderich_lore_data alderich_world_data)
 endif()
 
 target_include_directories(alderich PRIVATE

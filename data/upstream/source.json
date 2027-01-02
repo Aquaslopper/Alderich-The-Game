@@ -1,0 +1,90 @@
+{
+  "files": [
+    {
+      "bytes": 18700,
+      "local": "data/upstream/AGENTS.md",
+      "path": "AGENTS.md",
+      "sha": "ce62a37a1bd12d473621c9d86fa0dee68a3a1483"
+    },
+    {
+      "bytes": 5333,
+      "local": "data/upstream/artifacts.json",
+      "path": "data/artifacts.json",
+      "sha": "ad8c5430eb950bcc371de2af504a509fda712992"
+    },
+    {
+      "bytes": 14460,
+      "local": "data/upstream/economy.json",
+      "path": "data/economy.json",
+      "sha": "a9ff09480100579876effcea0a01870be88105fb"
+    },
+    {
+      "bytes": 5789,
+      "local": "data/upstream/factions.json",
+      "path": "data/factions.json",
+      "sha": "7ccdcd3f626ff2e9df59fda0cda6faf01bc7e1d8"
+    },
+    {
+      "bytes": 9586,
+      "local": "data/upstream/government.json",
+      "path": "data/government.json",
+      "sha": "36bcc5f009f75351c8f84f49cad9b10f1bb09e10"
+    },
+    {
+      "bytes": 3760,
+      "local": "data/upstream/hearth.json",
+      "path": "data/hearth.json",
+      "sha": "672a1c9c059f3d3145191015c79498e211d6d94e"
+    },
+    {
+      "bytes": 2840,
+      "local": "data/upstream/heroes.json",
+      "path": "data/heroes.json",
+      "sha": "971a427b168469161b6a66352e3b92076ea1cb68"
+    },
+    {
+      "bytes": 8924,
+      "local": "data/upstream/military.json",
+      "path": "data/military.json",
+      "sha": "64c9c9ef8d57f95307ceae84dd74b70470d3cae0"
+    },
+    {
+      "bytes": 7885,
+      "local": "data/upstream/monsters.json",
+      "path": "data/monsters.json",
+      "sha": "50f4895229bb18a346c6ffffe31ffb3bc14b3a76"
+    },
+    {
+      "bytes": 5570,
+      "local": "data/upstream/peoples.json",
+      "path": "data/peoples.json",
+      "sha": "15254fe3b4ae2c789ac5970e9fcc22e009fb1053"
+    },
+    {
+      "bytes": 8589,
+      "local": "data/upstream/press.json",
+      "path": "data/press.json",
+      "sha": "9119ff1589e0dd4d1bbf6a2100859098b5a1a5e8"
+    },
+    {
+      "bytes": 5218,
+      "local": "data/upstream/ruins.json",
+      "path": "data/ruins.json",
+      "sha": "6ae2577000ec429bbfcedd43fb4edef046855555"
+    },
+    {
+      "bytes": 5852,
+      "local": "data/upstream/spells.json",
+      "path": "data/spells.json",
+      "sha": "44d36a9bc0006778e37578e4bafc1e829a3a4fb8"
+    },
+    {
+      "bytes": 10334,
+      "local": "data/upstream/towns.json",
+      "path": "data/towns.json",
+      "sha": "134670e8d2301a6ba913ed321d259f106fe374d0"
+    }
+  ],
+  "ref": "main",
+  "repo": "Aquaslopper/Alderich"
+}

@@ -105,6 +105,8 @@ typedef struct {
     int32_t status_total;
     int32_t hitstop;            /* frames of freeze left after a sword hit */
     uint16_t buffered_pressed;  /* presses made during a hit-stop freeze */
+    int32_t zone;               /* ALD_ZONE_* from overworld.h */
+    int32_t map_open;           /* overworld: START map overlay visible */
 } AldGame;
 
 void game_init(AldGame *game);

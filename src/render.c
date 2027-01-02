@@ -14,6 +14,9 @@
 #include "generated/environment_atlas.h"
 #include "generated/fx_atlas.h"
 #include "generated/ui_atlas.h"
+#include "generated/overworld_atlas.h"
+#include "generated/overworld_icons_atlas.h"
+#include "overworld.h"
 
 #define OT_LENGTH 2048
 #define PACKET_WORDS 32768
@@ -219,7 +222,22 @@ static uint16_t fx_tpage;
 static uint16_t fx_clut;
 static uint16_t ui_tpage;
 static uint16_t ui_clut;
+static uint16_t overworld_tpage;
+static uint16_t overworld_clut;
+static uint16_t icons_tpage;
+static uint16_t icons_clut;
 static uint32_t texture_words[(TEX_SIZE * TEX_SIZE) / 2];
+
+/* Overworld terrain: the 33x33 baked height grid becomes an SVECTOR mesh in
+ * world units; per frame it is gathered chunk-by-chunk (9x9 verts each) and
+ * projected with one GTE batch per chunk. */
+#define OW_VERTS (ALD_OW_GRID_N * ALD_OW_GRID_N)
+#define OW_CHUNK_VERTS ((ALD_OW_CHUNK_TILES + 1) * (ALD_OW_CHUNK_TILES + 1))
+static SVECTOR ow_verts[OW_VERTS];
+static SVECTOR ow_chunk_verts[OW_CHUNK_VERTS];
+static MeshStyle ow_biome_styles[ALD_OW_BIOME_ASH_BONE + 1];
+static uint32_t ow_sxy[OW_CHUNK_VERTS];
+static int32_t ow_sz[OW_CHUNK_VERTS];
 
 static const AldMaterial materials[6] = {
     { 0, 0, 63 },   /* MAT_COBBLE: weathered flagstone */
@@ -514,7 +532,7 @@ static void upload_textures(void) {
         DrawSync(0);
     }
 
-    /* Seven 256x256 4-bit atlas pages (tp = 0), each 64 VRAM words wide at
+    /* Nine 256x256 4-bit atlas pages (tp = 0), each 64 VRAM words wide at
      * y = 0, with 16-entry CLUTs on the row at y = 256.  The hero and the
      * Hollow Sentinel own two pages each; page/CLUT coordinates and frame
      * tables are in src/generated/*_atlas.h, owned by tools/build_atlases.py. */
@@ -536,6 +554,15 @@ static void upload_textures(void) {
     upload_atlas(single, 1, ALD_UI_VRAM_X, ALD_UI_ATLAS_H,
         ald_ui_clut, ALD_UI_CLUT_X, ALD_UI_CLUT_Y, ALD_UI_CLUT_COUNT,
         &ui_tpage, &ui_clut);
+    single[0] = ald_overworld_atlas;
+    upload_atlas(single, 1, ALD_OVERWORLD_VRAM_X, ALD_OVERWORLD_ATLAS_H,
+        ald_overworld_clut, ALD_OVERWORLD_CLUT_X, ALD_OVERWORLD_CLUT_Y,
+        ALD_OVERWORLD_CLUT_COUNT, &overworld_tpage, &overworld_clut);
+    single[0] = ald_overworld_icons_atlas;
+    upload_atlas(single, 1, ALD_OVERWORLD_ICONS_VRAM_X, ALD_OVERWORLD_ICONS_ATLAS_H,
+        ald_overworld_icons_clut, ALD_OVERWORLD_ICONS_CLUT_X,
+        ALD_OVERWORLD_ICONS_CLUT_Y, ALD_OVERWORLD_ICONS_CLUT_COUNT,
+        &icons_tpage, &icons_clut);
     /* Static courtyard stonework samples the environment page. */
     texture_tpage[3] = env_tpage;
     texture_clut[3] = env_clut;
@@ -2516,6 +2543,262 @@ static int32_t project_point(
     return 1;
 }
 
+/* ------------------------------------------------------------------------ */
+/* Overworld terrain (Step 2.2)                                             */
+/* ------------------------------------------------------------------------ */
+
+/* Per-biome modulation tints.  The terrain textures carry the detail; these
+ * only steer the hue slightly.  All styles draw with BIAS_FLOOR so actors
+ * always sit on top. */
+static const uint8_t ow_biome_tint[ALD_OW_BIOME_ASH_BONE + 1][3] = {
+    { 238, 248, 232 },   /* GRASS */
+    { 214, 232, 210 },   /* FOREST */
+    { 206, 224, 248 },   /* WATER_DEEP */
+    { 224, 238, 255 },   /* WATER_SHALLOW */
+    { 240, 248, 255 },   /* WATER_FOAM */
+    { 240, 232, 214 },   /* SHORE */
+    { 240, 232, 218 },   /* ROAD */
+    { 226, 218, 204 },   /* ROAD_WORN */
+    { 218, 230, 202 },   /* ROAD_MOSS */
+    { 210, 220, 196 },   /* ROAD_MOSS_WORN */
+    { 226, 222, 216 },   /* ROCK */
+    { 250, 248, 244 },   /* ROCK_SNOW */
+    { 222, 218, 212 },   /* ASH */
+    { 238, 234, 224 }    /* ASH_BONE */
+};
+
+/* Builds the world-unit SVECTOR heightmap from the baked tables and the
+ * per-biome styles.  Called once from render_init(), after overworld_bake(). */
+static void build_overworld(void) {
+    const int16_t *heights = overworld_heights();
+    int32_t i;
+    int32_t j;
+
+    for (j = 0; j < ALD_OW_GRID_N; ++j) {
+        for (i = 0; i < ALD_OW_GRID_N; ++i) {
+            SVECTOR *vertex = &ow_verts[j * ALD_OW_GRID_N + i];
+            int32_t h = heights[j * ALD_OW_GRID_N + i];
+            vertex->vx = (int16_t)(-ALD_OW_HALF + i * ALD_OW_SPACING);
+            vertex->vy = (int16_t)(-h);
+            vertex->vz = (int16_t)(-ALD_OW_HALF + j * ALD_OW_SPACING);
+            vertex->pad = 0;
+        }
+    }
+    for (i = 0; i <= ALD_OW_BIOME_ASH_BONE; ++i) {
+        ow_biome_styles[i] = make_style(
+            MAT_NONE, ow_biome_tint[i][0], ow_biome_tint[i][1],
+            ow_biome_tint[i][2], 0, BIAS_FLOOR
+        );
+    }
+}
+
+/* One overworld terrain quad, textured from the terrain atlas.  Winding and
+ * UV order follow the courtyard floor-grid path exactly (see emit_floor_tile):
+ * corners are written to the primitive in PS1 strip Z-order (TL, TR, BL, BR)
+ * straight from the grid indices, never re-swapped. */
+static int32_t emit_terrain_tile(
+    const MeshStyle *style, const uint32_t *sxy, const int32_t *sz,
+    int32_t v00, int32_t v10, int32_t v01, int32_t v11, int32_t shade,
+    int32_t cell_col, int32_t cell_row
+) {
+    ScreenQuad bounds;
+    POLY_FT4 *poly;
+    int32_t u0 = ALD_OVERWORLD_CELL_U(cell_col);
+    int32_t v0 = ALD_OVERWORLD_CELL_V(cell_row);
+    int32_t u1 = u0 + ALD_OVERWORLD_CELL_W - 1;
+    int32_t v1 = v0 + ALD_OVERWORLD_CELL_H - 1;
+    int32_t x00 = (int16_t)(sxy[v00] & 0xFFFF);
+    int32_t y00 = (int16_t)(sxy[v00] >> 16);
+    int32_t x10 = (int16_t)(sxy[v10] & 0xFFFF);
+    int32_t y10 = (int16_t)(sxy[v10] >> 16);
+    int32_t x01 = (int16_t)(sxy[v01] & 0xFFFF);
+    int32_t y01 = (int16_t)(sxy[v01] >> 16);
+    int32_t x11 = (int16_t)(sxy[v11] & 0xFFFF);
+    int32_t y11 = (int16_t)(sxy[v11] >> 16);
+    int32_t visible;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+
+    gte_ldsxy3(sxy[v00], sxy[v01], sxy[v11]);
+    gte_nclip();
+    gte_stopz(&visible);
+    if (visible <= 0) {
+        return 1;
+    }
+
+    bounds.x[0] = x00; bounds.x[1] = x10; bounds.x[2] = x01; bounds.x[3] = x11;
+    bounds.y[0] = y00; bounds.y[1] = y10; bounds.y[2] = y01; bounds.y[3] = y11;
+    bounds.depth = (sz[v00] + sz[v10] + sz[v01] + sz[v11]) >> 2;
+    bounds.shade = shade;
+    if (outside_screen_quad(&bounds)) {
+        return 1;
+    }
+
+    fog_shade(
+        bounds.depth, shade, style->emissive,
+        style->r, style->g, style->b, &r, &g, &b
+    );
+
+    poly = (POLY_FT4 *)allocate_primitive(
+        &renderer, depth_to_ot(bounds.depth + style->bias), sizeof(POLY_FT4)
+    );
+    if (poly == NULL) {
+        return 0;
+    }
+    setPolyFT4(poly);
+    setRGB0(poly, r, g, b);
+    /* PS1 strip order: TL, TR, BL, BR. */
+    setXY4(poly, x00, y00, x10, y10, x01, y01, x11, y11);
+    setUV4(poly, u0, v0, u1, v0, u0, v1, u1, v1);
+    poly->tpage = overworld_tpage;
+    poly->clut = overworld_clut;
+    ++mesh_emitted;
+    return 1;
+}
+
+/* Projects one 9x9 chunk (81 verts) in a single GTE batch, then emits its
+ * 8x8 quads.  Chunks whose centre falls behind the camera or beyond the
+ * Grey Wind fog are skipped entirely, transforms included. */
+static void draw_overworld_chunk(
+    const RenderView *view, const AldGame *game, int32_t chunk_x, int32_t chunk_y
+) {
+    int32_t base_x = chunk_x * ALD_OW_CHUNK_TILES;
+    int32_t base_y = chunk_y * ALD_OW_CHUNK_TILES;
+    AldVec3 centre;
+    int32_t vc[3];
+    const uint8_t *biome = overworld_tile_biome();
+    const uint8_t *cell_col = overworld_tile_cell_col();
+    const uint8_t *cell_row = overworld_tile_cell_row();
+    const uint8_t *tile_shade = overworld_tile_shade();
+    int32_t li;
+    int32_t lj;
+    int32_t k = 0;
+
+    centre.x = ALD_FX(-ALD_OW_HALF + (base_x + ALD_OW_CHUNK_TILES / 2) *
+        ALD_OW_SPACING);
+    centre.y = 0;
+    centre.z = ALD_FX(-ALD_OW_HALF + (base_y + ALD_OW_CHUNK_TILES / 2) *
+        ALD_OW_SPACING);
+    view_offset(view, &centre, vc);
+    if (vc[2] < -CULL_BEHIND || vc[2] > FOG_FAR) {
+        return;
+    }
+    /* Wide side frustum, plus the chunk half-diagonal (about 283 units)
+     * so no visible sliver of the chunk is dropped. */
+    if (ald_abs(vc[0]) > vc[2] + CULL_SIDE + 300) {
+        return;
+    }
+
+    /* Gather the chunk's 9x9 vertices into a contiguous batch. */
+    for (lj = 0; lj <= ALD_OW_CHUNK_TILES; ++lj) {
+        for (li = 0; li <= ALD_OW_CHUNK_TILES; ++li) {
+            ow_chunk_verts[k++] =
+                ow_verts[(base_y + lj) * ALD_OW_GRID_N + base_x + li];
+        }
+    }
+    project_batch(ow_chunk_verts, OW_CHUNK_VERTS, 0, ow_sxy, ow_sz);
+
+    for (lj = 0; lj < ALD_OW_CHUNK_TILES; ++lj) {
+        for (li = 0; li < ALD_OW_CHUNK_TILES; ++li) {
+            int32_t gi = base_x + li;
+            int32_t gj = base_y + lj;
+            int32_t tile = gj * ALD_OW_TILE_N + gi;
+            int32_t v00 = lj * (ALD_OW_CHUNK_TILES + 1) + li;
+            int32_t v10 = v00 + 1;
+            int32_t v01 = v00 + ALD_OW_CHUNK_TILES + 1;
+            int32_t v11 = v01 + 1;
+            int32_t cell_c = cell_col[tile];
+            int32_t cell_r = cell_row[tile];
+            int32_t tile_biome = biome[tile];
+
+            if (ow_sz[v00] < NEAR_CLIP || ow_sz[v10] < NEAR_CLIP ||
+                ow_sz[v01] < NEAR_CLIP || ow_sz[v11] < NEAR_CLIP) {
+                continue;
+            }
+            if (tile_biome == ALD_OW_BIOME_WATER_FOAM) {
+                /* Surf breathes: alternate between foam and open shallow
+                 * water every quarter second. */
+                cell_c = ((game->frame >> 4) & 1) ? 2 : 1;
+                cell_r = 1;
+            }
+            if (!emit_terrain_tile(
+                &ow_biome_styles[tile_biome], ow_sxy, ow_sz,
+                v00, v10, v01, v11, tile_shade[tile], cell_c, cell_r
+            )) {
+                return;
+            }
+        }
+    }
+}
+
+/* Canonical settlement/ruin icons standing on their atlas coordinates. */
+static void draw_overworld_markers(const RenderView *view) {
+    RenderContext *context = &renderer;
+    const AldOverworldMarker *markers = overworld_markers();
+    int32_t i;
+
+    for (i = 0; i < ALD_OW_MARKER_COUNT; ++i) {
+        const AldOverworldMarker *marker = &markers[i];
+        AldVec3 base;
+        int32_t vc[3];
+        SpriteCell cell;
+        int32_t dist;
+
+        base.x = ALD_FX(marker->world_x);
+        base.z = ALD_FX(marker->world_z);
+        base.y = ALD_FX(
+            -overworld_height_at(base.x, base.z));
+        view_offset(view, &base, vc);
+        if (vc[2] < -60 || vc[2] > FOG_FAR) {
+            continue;
+        }
+        if (ald_abs(vc[0]) > vc[2] + CULL_SIDE) {
+            continue;
+        }
+
+        sprite_cell_set(
+            &cell, icons_tpage, icons_clut,
+            ALD_OVERWORLD_ICONS_CELL_U(marker->icon),
+            ALD_OVERWORLD_ICONS_CELL_V(ALD_OVERWORLD_ICONS_ROW_ICON),
+            ALD_OVERWORLD_ICONS_CELL_W, ALD_OVERWORLD_ICONS_CELL_H
+        );
+        draw_billboard(view, &base, 30, 74, &cell, 0,
+            128, 128, 128, BIAS_NONE);
+
+        /* Naming the place when the knight draws near. */
+        dist = ald_length_xz(
+            base.x - view->eye.x, base.z - view->eye.z) >> 12;
+        if (dist < 380 && marker->name != NULL &&
+            strlen(marker->name) <= 30) {
+            int32_t sx;
+            int32_t sy;
+            if (project_point(view, &base, 92, &sx, &sy)) {
+                draw_text(
+                    context, sx - text_width(marker->name) / 2, sy,
+                    HUD_TEXT_SLOT, marker->name);
+            }
+        }
+    }
+}
+
+static void draw_overworld(const RenderView *view, const AldGame *game) {
+    MATRIX mv;
+    int32_t chunk_x;
+    int32_t chunk_y;
+
+    make_view_matrix(view, &mv);
+    gte_SetRotMatrix(&mv);
+    gte_SetTransMatrix(&mv);
+
+    for (chunk_y = 0; chunk_y < ALD_OW_CHUNK_N; ++chunk_y) {
+        for (chunk_x = 0; chunk_x < ALD_OW_CHUNK_N; ++chunk_x) {
+            draw_overworld_chunk(view, game, chunk_x, chunk_y);
+        }
+    }
+    draw_overworld_markers(view);
+}
+
 /* Floating combat cue that drifts up from whoever it concerns. */
 static void render_status_cue(const RenderView *view, const AldGame *game) {
     const char *cue = NULL;
@@ -2656,7 +2939,301 @@ static void draw_ui_art(
     poly->clut = ui_clut;
 }
 
+/* ------------------------------------------------------------------------ */
+/* Overworld HUD                                                            */
+/* ------------------------------------------------------------------------ */
+
+/* Allocates a HUD primitive in slot 0, which draws last (on top of the slot 1
+ * map fill).  allocate_primitive() clamps 0 -> 1, so map icons and the player
+ * marker must bypass that clamp or the biome rows would paint over them. */
+static void *allocate_overlay_primitive(RenderContext *context, size_t size) {
+    void *primitive = allocate_packet(context, size);
+    if (primitive != NULL) {
+        addPrim(context->buffers[context->active].ot + HUD_TEXT_SLOT, primitive);
+        ++profiler_prim_count;
+    }
+    return primitive;
+}
+
+static void draw_overlay_tile(
+    RenderContext *context, int32_t x, int32_t y, int32_t w, int32_t h,
+    int32_t r, int32_t g, int32_t b
+) {
+    TILE *tile = (TILE *)allocate_overlay_primitive(context, sizeof(TILE));
+    if (tile == NULL) {
+        return;
+    }
+    setTile(tile);
+    setXY0(tile, x, y);
+    setWH(tile, w, h);
+    setRGB0(tile, r, g, b);
+}
+
+/* Axis-aligned icon quad from the overworld icons atlas; used by the map
+ * overlay only. */
+static void draw_icon(
+    int32_t x, int32_t y, int32_t w, int32_t h, int32_t icon
+) {
+    RenderContext *context = &renderer;
+    POLY_FT4 *polygon = (POLY_FT4 *)allocate_overlay_primitive(
+        context, sizeof(POLY_FT4)
+    );
+    int32_t u0 = ALD_OVERWORLD_ICONS_CELL_U(icon);
+    int32_t v0 = ALD_OVERWORLD_ICONS_CELL_V(ALD_OVERWORLD_ICONS_ROW_ICON);
+    int32_t u1 = u0 + ALD_OVERWORLD_ICONS_CELL_W - 1;
+    int32_t v1 = v0 + ALD_OVERWORLD_ICONS_CELL_H - 1;
+
+    if (polygon == NULL) {
+        return;
+    }
+    setPolyFT4(polygon);
+    setRGB0(polygon, 128, 128, 128);
+    setXY4(polygon, x, y, x + w - 1, y, x, y + h - 1, x + w - 1, y + h - 1);
+    setUV4(polygon, u0, v0, u1, v0, u0, v1, u1, v1);
+    polygon->tpage = icons_tpage;
+    polygon->clut = icons_clut;
+}
+
+/* Atlas percentages are 0..100; 100 would print as "00" through a 2-digit
+ * formatter, so emit three digits only for the far map edge. */
+static char *format_atlas_coord(char *out, int32_t value) {
+    if (value >= 100) {
+        *out++ = '1';
+        *out++ = '0';
+        *out++ = '0';
+    } else {
+        if (value < 0) {
+            value = 0;
+        }
+        *out++ = (char)('0' + value / 10);
+        *out++ = (char)('0' + value % 10);
+    }
+    return out;
+}
+
+/* Region names arrive in mixed case from the canonical data; the debug font
+ * is happier with capitals, and the map overlay wants them terse. */
+static void ow_region_upper(char *out, size_t size, const char *region) {
+    size_t k = 0;
+
+    while (region[k] != '\0' && k + 1 < size) {
+        char c = region[k];
+        if (c >= 'a' && c <= 'z') {
+            c = (char)(c - 32);
+        }
+        out[k] = c;
+        ++k;
+    }
+    out[k] = '\0';
+}
+
+static const char *ow_compass8[8] = {
+    "S", "SE", "E", "NE", "N", "NW", "W", "SW"
+};
+
+/* Top-right compass readout: camera heading, player atlas coordinates and
+ * the region the nearest canonical settlement belongs to. */
+static void render_overworld_compass(const AldGame *game) {
+    RenderContext *context = &renderer;
+    char line[20];
+    char upper[32];
+    const char *dir;
+    char *cursor = line;
+    int32_t atlas_x = 50;
+    int32_t atlas_y = 50;
+    int32_t sector;
+
+    overworld_atlas_of(
+        game->player.position.x, game->player.position.z, &atlas_x, &atlas_y);
+    sector = (ald_angle_wrap(game->camera_yaw) + 256) >> 9;
+    dir = ow_compass8[sector & 7];
+    while (*dir != '\0') {
+        *cursor++ = *dir++;
+    }
+    *cursor++ = ' ';
+    cursor = format_atlas_coord(cursor, atlas_x);
+    *cursor++ = ',';
+    cursor = format_atlas_coord(cursor, atlas_y);
+    *cursor = '\0';
+    draw_text(context, ALD_SCREEN_W - text_width(line) - 6, 6,
+        HUD_TEXT_SLOT, line);
+
+    ow_region_upper(upper, sizeof(upper),
+        overworld_region_near(game->player.position.x,
+                              game->player.position.z));
+    draw_text(context, ALD_SCREEN_W - text_width(upper) - 6, 16,
+        HUD_TEXT_SLOT, upper);
+}
+
+/* Minimap colours per AldOverworldBiome, matched to the gothic terrain atlas. */
+static const uint8_t ow_map_color[ALD_OW_BIOME_ASH_BONE + 1][3] = {
+    { 66, 78, 52 },     /* GRASS */
+    { 40, 52, 38 },     /* FOREST */
+    { 22, 36, 52 },     /* WATER_DEEP */
+    { 36, 56, 74 },     /* WATER_SHALLOW */
+    { 78, 96, 108 },    /* WATER_FOAM */
+    { 92, 88, 74 },     /* SHORE */
+    { 86, 82, 74 },     /* ROAD */
+    { 74, 70, 64 },     /* ROAD_WORN */
+    { 72, 78, 58 },     /* ROAD_MOSS */
+    { 64, 70, 52 },     /* ROAD_MOSS_WORN */
+    { 76, 74, 70 },     /* ROCK */
+    { 130, 132, 126 },  /* ROCK_SNOW */
+    { 84, 80, 74 },     /* ASH */
+    { 118, 114, 104 }   /* ASH_BONE */
+};
+
+/* START map overlay: the whole realm on one screen.  The biome grid is
+ * painted as run-length rows of solid tiles (a few hundred small TILE
+ * packets), the canonical settlements and ruins are plotted from the
+ * generated world atlas tables, and the knight's position is a blinking
+ * gold diamond. */
+static void render_map_overlay(const AldGame *game) {
+    RenderContext *context = &renderer;
+    const AldOverworldMarker *markers = overworld_markers();
+    const uint8_t *biome = overworld_tile_biome();
+    int32_t map_x = 88;
+    int32_t map_y = 40;
+    int32_t map_px = ALD_OW_TILE_N * 4;      /* 128x128 */
+    int32_t atlas_x = 50;
+    int32_t atlas_y = 50;
+    int32_t row;
+    int32_t col;
+    int32_t i;
+    char line[20];
+    char upper[32];
+
+    draw_tile(context, 8, 12, 304, 216, HUD_BACK_SLOT, 11, 12, 20);
+    draw_tile(context, 8, 12, 304, 2, HUD_FILL_SLOT, 142, 126, 64);
+    draw_tile(context, 8, 226, 304, 2, HUD_FILL_SLOT, 142, 126, 64);
+    draw_tile(context, 8, 12, 2, 216, HUD_FILL_SLOT, 142, 126, 64);
+    draw_tile(context, 310, 12, 2, 216, HUD_FILL_SLOT, 142, 126, 64);
+
+    draw_text(context, text_center_x("THE REALM OF ALDERICH"), 17,
+        HUD_TEXT_SLOT, "THE REALM OF ALDERICH");
+
+    for (row = 0; row < ALD_OW_TILE_N; ++row) {
+        col = 0;
+        while (col < ALD_OW_TILE_N) {
+            int32_t value = biome[row * ALD_OW_TILE_N + col];
+            int32_t start = col;
+            while (col < ALD_OW_TILE_N &&
+                   biome[row * ALD_OW_TILE_N + col] == value) {
+                ++col;
+            }
+            draw_tile(context, map_x + start * 4, map_y + row * 4,
+                (col - start) * 4, 4, HUD_FILL_SLOT,
+                ow_map_color[value][0], ow_map_color[value][1],
+                ow_map_color[value][2]);
+        }
+    }
+
+    /* Cardinal letters inside the map edges. */
+    draw_text(context, map_x + map_px / 2 - 4, map_y + 2,
+        HUD_TEXT_SLOT, "N");
+    draw_text(context, map_x + map_px / 2 - 4, map_y + map_px - 10,
+        HUD_TEXT_SLOT, "S");
+    draw_text(context, map_x + 2, map_y + map_px / 2 - 4,
+        HUD_TEXT_SLOT, "W");
+    draw_text(context, map_x + map_px - 10, map_y + map_px / 2 - 4,
+        HUD_TEXT_SLOT, "E");
+
+    /* Settlement and ruin icons, straight from the canonical tables. */
+    for (i = 0; i < ALD_OW_MARKER_COUNT; ++i) {
+        int32_t px = map_x + (markers[i].atlas_x * map_px) / 100;
+        int32_t py = map_y + (markers[i].atlas_y * map_px) / 100;
+        draw_icon(px - 5, py - 5, 11, 11, markers[i].icon);
+    }
+
+    /* The knight: a blinking gold diamond with a dark rim. */
+    overworld_atlas_of(game->player.position.x, game->player.position.z,
+        &atlas_x, &atlas_y);
+    {
+        int32_t px = map_x + (atlas_x * map_px) / 100;
+        int32_t py = map_y + (atlas_y * map_px) / 100;
+        draw_overlay_tile(context, px - 3, py - 3, 7, 7, 26, 24, 18);
+        draw_overlay_tile(context, px - 2, py - 2, 5, 5, 226, 178, 60);
+        if ((game->frame >> 3) & 1) {
+            draw_overlay_tile(context, px - 1, py - 1, 3, 3,
+                255, 240, 190);
+        }
+    }
+
+    {
+        char *cursor = line;
+        *cursor++ = 'X';
+        *cursor++ = ':';
+        cursor = format_atlas_coord(cursor, atlas_x);
+        *cursor++ = ' ';
+        *cursor++ = 'Y';
+        *cursor++ = ':';
+        cursor = format_atlas_coord(cursor, atlas_y);
+        *cursor = '\0';
+    }
+    draw_text(context, text_center_x(line), 174, HUD_TEXT_SLOT, line);
+
+    ow_region_upper(upper, sizeof(upper),
+        overworld_region_near(game->player.position.x,
+                              game->player.position.z));
+    draw_text(context, text_center_x(upper), 186, HUD_TEXT_SLOT, upper);
+
+    /* Legend: holds, towns, ruins. */
+    {
+        int32_t lx = 58;
+        draw_icon(lx, 199, 11, 11, ALD_OW_ICON_TOWER);
+        draw_text(context, lx + 15, 201, HUD_TEXT_SLOT, "HOLDS");
+        draw_icon(lx + 66, 199, 11, 11, ALD_OW_ICON_VILLAGE);
+        draw_text(context, lx + 81, 201, HUD_TEXT_SLOT, "TOWNS");
+        draw_icon(lx + 132, 199, 11, 11, ALD_OW_ICON_RUIN);
+        draw_text(context, lx + 147, 201, HUD_TEXT_SLOT, "RUINS");
+    }
+
+    draw_text(context, text_center_x("START: CLOSE MAP"), 215,
+        HUD_TEXT_SLOT, "START: CLOSE MAP");
+}
+
+static void render_overworld_hud(const AldGame *game) {
+    RenderContext *context = &renderer;
+    int32_t banner_show = 0;
+
+    /* Souls-style vitals, same layout as the courtyard. */
+    draw_bar(context, 16, 7, 118, 7,
+        game->player.health, game->player.max_health, 190, 28, 28);
+    draw_bar(context, 16, 16, 118, 4,
+        game->player.stamina, game->player.max_stamina, 80, 180, 70);
+    draw_ui_art(0, 3, 16, 21,
+        ALD_UI_CAP_SEAL_LEFT_U, ALD_UI_CAP_SEAL_LEFT_V,
+        ALD_UI_CAP_SEAL_LEFT_W, ALD_UI_CAP_SEAL_LEFT_H, 0);
+    draw_ui_art(135, 3, 16, 21,
+        ALD_UI_CAP_SEAL_RIGHT_U, ALD_UI_CAP_SEAL_RIGHT_V,
+        ALD_UI_CAP_SEAL_RIGHT_W, ALD_UI_CAP_SEAL_RIGHT_H, 0);
+
+    /* Zone banner on entering the realm, same dither fade as the arena. */
+    if (game->frame < BANNER_SOLID_FRAMES) {
+        banner_show = 1;
+    } else if (game->frame < BANNER_FADE_END) {
+        int32_t level = (int32_t)(BANNER_FADE_END - game->frame) / 20;
+        banner_show = (int32_t)((game->frame >> 2) & 3) < level;
+    }
+    if (banner_show) {
+        draw_text(context, text_center_x("THE REALM OF ALDERICH"), 40,
+            HUD_TEXT_SLOT, "THE REALM OF ALDERICH");
+    }
+
+    render_overworld_compass(game);
+    render_profiler_hud(context);
+
+    if (game->map_open) {
+        render_map_overlay(game);
+    }
+}
+
 static void render_hud(const RenderView *view, const AldGame *game) {
+    if (game->zone == ALD_ZONE_OVERWORLD) {
+        render_overworld_hud(game);
+        return;
+    }
+
     RenderContext *context = &renderer;
     const AldPlayer *player = &game->player;
     const AldEnemy *enemy = &game->enemy;
@@ -2849,6 +3426,8 @@ void render_init(void) {
     upload_textures();
     build_floor_grid();
     build_static_courtyard();
+    overworld_bake();
+    build_overworld();
 
     /* HBlank scanline profiler: Root Counter 1 counts scanlines, target
      * 0xFFFF (never reached: it is reset every frame), IRQ mode.  Started
@@ -2873,6 +3452,14 @@ void render_init(void) {
 void render_draw(const AldGame *game) {
     RenderView view;
     make_view(&view, &game->camera_eye, &game->camera_target);
+    if (game->zone == ALD_ZONE_OVERWORLD) {
+        draw_overworld(&view, game);
+        draw_shadow(&view, &game->player.position, 30);
+        draw_player(&view, game);
+        render_hud(&view, game);
+        flip_buffers();
+        return;
+    }
     draw_courtyard(&view, game);
     draw_shadow(&view, &game->player.position, 34);
     if (game->enemy.state != ALD_ACTOR_DEAD) {

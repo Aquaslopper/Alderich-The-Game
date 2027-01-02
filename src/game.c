@@ -2,6 +2,7 @@
 #include <psxpad.h>
 #include "game.h"
 #include "world.h"
+#include "overworld.h"
 
 /* All distances, speeds and positions below are 1.19.12 fixed point; plain
  * numbers in ALD_FX(...) are whole world units.  Timings are frames at 60 Hz. */
@@ -238,7 +239,11 @@ void game_reset(AldGame *game) {
 }
 
 void game_init(AldGame *game) {
-    game_reset(game);
+    /* The realm crawl is the spine of the game: start on the overworld at
+     * the Alderhelm canonical coordinate.  The Outer Gate courtyard arena
+     * remains the local zone the overworld portals into (Step 2.3). */
+    memset(game, 0, sizeof(*game));
+    overworld_enter(game);
 }
 
 int32_t player_is_invulnerable(const AldGame *game) {
@@ -700,6 +705,11 @@ static void update_soft_lock(AldGame *game, const AldInput *input) {
 
 void game_update(AldGame *game, const AldInput *input) {
     AldInput frame_input;
+
+    if (game->zone == ALD_ZONE_OVERWORLD) {
+        overworld_update(game, input);
+        return;
+    }
 
     if (input->pressed & PAD_START) {
         game_reset(game);

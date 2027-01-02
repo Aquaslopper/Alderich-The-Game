@@ -38,6 +38,18 @@ jobs:
       - name: Verify generated lore is current
         run: git diff --exit-code -- src/generated/lore_data.h
 
+      - name: Compile the canonical world atlas
+        run: python3 tools/sync_alderich.py compile --data-dir data/upstream --output src/generated/world_atlas_data.h
+
+      - name: Verify generated world atlas is current
+        run: git diff --exit-code -- src/generated/world_atlas_data.h
+
+      - name: Render the C overworld bake preview
+        run: python3 tools/preview_overworld.py
+
+      - name: Verify overworld preview is current
+        run: git diff --exit-code -- assets/overworld_preview.png
+
       - name: Build gothic sprite atlases (chroma key + PS1 CLUT quantizer)
         run: python3 tools/build_atlases.py
 
@@ -50,12 +62,16 @@ jobs:
             src/generated/environment_atlas.h \
             src/generated/fx_atlas.h \
             src/generated/ui_atlas.h \
+            src/generated/overworld_atlas.h \
+            src/generated/overworld_icons_atlas.h \
             assets/preview_hero_atlas.png \
             assets/quantized_hero.png \
             assets/quantized_enemy.png \
             assets/quantized_environment.png \
             assets/quantized_fx.png \
-            assets/quantized_ui.png
+            assets/quantized_ui.png \
+            assets/quantized_overworld.png \
+            assets/quantized_overworld_icons.png
           test -z "$(git status --porcelain -- src/generated assets)"
 
       - name: Configure and build PS-EXE and CD image
