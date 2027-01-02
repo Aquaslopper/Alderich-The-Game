@@ -44,12 +44,6 @@ jobs:
       - name: Verify generated world atlas is current
         run: git diff --exit-code -- src/generated/world_atlas_data.h
 
-      - name: Synthesize the overworld master sheets
-        run: python3 tools/make_overworld_atlas.py
-
-      - name: Verify overworld master sheets are current
-        run: git diff --exit-code -- assets/atlases/overworld_atlas.png assets/atlases/overworld_icons_atlas.png
-
       - name: Render the C overworld bake preview
         run: python3 tools/preview_overworld.py
 

@@ -3065,22 +3065,22 @@ static void render_overworld_compass(const AldGame *game) {
         HUD_TEXT_SLOT, upper);
 }
 
-/* Minimap colours per AldOverworldBiome. */
+/* Minimap colours per AldOverworldBiome, matched to the gothic terrain atlas. */
 static const uint8_t ow_map_color[ALD_OW_BIOME_ASH_BONE + 1][3] = {
-    { 56, 102, 48 },    /* GRASS */
-    { 32, 60, 34 },     /* FOREST */
-    { 26, 52, 92 },     /* WATER_DEEP */
-    { 38, 76, 122 },    /* WATER_SHALLOW */
-    { 66, 116, 156 },   /* WATER_FOAM */
-    { 122, 114, 90 },   /* SHORE */
-    { 118, 112, 98 },   /* ROAD */
-    { 104, 98, 86 },    /* ROAD_WORN */
-    { 88, 102, 64 },    /* ROAD_MOSS */
-    { 84, 90, 62 },     /* ROAD_MOSS_WORN */
-    { 98, 94, 88 },     /* ROCK */
-    { 158, 154, 142 },  /* ROCK_SNOW */
-    { 114, 110, 102 },  /* ASH */
-    { 140, 136, 124 }   /* ASH_BONE */
+    { 66, 78, 52 },     /* GRASS */
+    { 40, 52, 38 },     /* FOREST */
+    { 22, 36, 52 },     /* WATER_DEEP */
+    { 36, 56, 74 },     /* WATER_SHALLOW */
+    { 78, 96, 108 },    /* WATER_FOAM */
+    { 92, 88, 74 },     /* SHORE */
+    { 86, 82, 74 },     /* ROAD */
+    { 74, 70, 64 },     /* ROAD_WORN */
+    { 72, 78, 58 },     /* ROAD_MOSS */
+    { 64, 70, 52 },     /* ROAD_MOSS_WORN */
+    { 76, 74, 70 },     /* ROCK */
+    { 130, 132, 126 },  /* ROCK_SNOW */
+    { 84, 80, 74 },     /* ASH */
+    { 118, 114, 104 }   /* ASH_BONE */
 };
 
 /* START map overlay: the whole realm on one screen.  The biome grid is

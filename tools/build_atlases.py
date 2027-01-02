@@ -5,9 +5,7 @@ Inputs (committed master sprite sheets in assets/atlases/):
   hero_atlas.png        4x4 cells of 64x64   (#FF00FF chroma key)
   enemy_atlas.png       4x3 cells of 64x64   (#FF00FF chroma key)
   environment_atlas.png 4x4 cells of 64x64   (opaque, no chroma key)
-  overworld_atlas.png   4x4 cells of 64x64   (opaque; synthesized by
-                          tools/make_overworld_atlas.py, which paints the
-                          terrain grid on exact texel boundaries)
+  overworld_atlas.png   4x4 cells of 64x64   (opaque, gothic terrain grid)
   overworld_icons_atlas.png 4x1 cells of 64x64 (#FF00FF chroma key)
   fx_atlas.png          4x2 cells of 64x64   (#FF00FF chroma key)
   ui_atlas.png          2x2 cells of 128x64  (#FF00FF chroma key)
