@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 from build_atlases import write_rgb_png  # noqa: E402
 
-GRID_N = 33
-TILE_N = 32
+GRID_N = 81
+TILE_N = 80
 MARKER_COUNT = 23
 SETTLEMENT_COUNT = 16
 SCALE = 8
@@ -169,7 +169,7 @@ def main() -> None:
     flat_heights = [h for row in heights for h in row]
     print("min height %d, max height %d" % (min(flat_heights), max(flat_heights)))
     for atlas_x, atlas_y, wx, wz, name in markers[:SETTLEMENT_COUNT]:
-        h = heights[(wz + 800) // 50][(wx + 800) // 50]
+        h = heights[(wz + 800) // 20][(wx + 800) // 20]
         print("%-28s atlas(%3d,%3d) world(%5d,%5d) h=%4d %s" %
               (name, atlas_x, atlas_y, wx, wz, h,
                "WATER!" if h <= 0 else "ok"))

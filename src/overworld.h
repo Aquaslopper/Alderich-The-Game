@@ -20,17 +20,21 @@
  * the camera (yaw 0 looks down +Z, "south" on the map).  One atlas point is
  * 16 world units; the realm is a 1600x1600 square centred on the origin.
  *
- * The terrain is a regular grid, 33x33 vertices (32x32 quads) spaced 50
+ * The terrain is a regular grid, 81x81 vertices (80x80 quads) spaced 20
  * world units apart, pre-baked once in overworld_bake().  Heights come from
  * integer value noise plus authored "anchor bumps" at canonical anchors
  * (Ashen Marches highlands in the north-east, the Mirrormere basin, the
  * Mournlands depression, the western sea).  Rendering projects the grid in
- * 4x4 chunks of 8x8 quads and skips chunks that fall behind the camera or
- * beyond the Grey Wind fog, mirroring the static courtyard chunk cull.
+ * 10x10 chunks of 8x8 quads and skips chunks that fall behind the camera or
+ * beyond the region's Grey Wind fog, mirroring the static courtyard cull.
+ * Water tiles sample a flat y=0 plane instead of the bumpy height grid, so
+ * the Western Sea and Lake Mirrormere read as coherent water surfaces.
  *
  * Roads are baked into the per-tile terrain cell table at build time: any
  * tile whose centre lies within ROAD_HALF of a road segment connecting two
- * canonical settlements becomes a cobblestone quad.  Water, shore and
+ * canonical settlements (or a ruin trail) becomes a cobblestone quad.  At
+ * 20-unit spacing with a 16-unit half-width, roads form narrow continuous
+ * ribbons instead of coarse 50-unit checkerboards.  Water, shore and
  * impassable rock are never painted as road; roads simply fade into the
  * shallows at the coast.
  *
@@ -39,9 +43,9 @@
  * ------------------------------------------------------------------------- */
 
 /* Grid geometry, in world units. */
-#define ALD_OW_GRID_N 33                /* vertices per side */
-#define ALD_OW_TILE_N 32                /* quads per side */
-#define ALD_OW_SPACING 50
+#define ALD_OW_GRID_N 81                /* vertices per side */
+#define ALD_OW_TILE_N 80                /* quads per side */
+#define ALD_OW_SPACING 20
 #define ALD_OW_EXTENT (ALD_OW_TILE_N * ALD_OW_SPACING)   /* 1600 */
 #define ALD_OW_HALF (ALD_OW_EXTENT / 2)                  /* 800  */
 #define ALD_OW_ATLAS_SCALE 16           /* world units per atlas point */
@@ -51,15 +55,15 @@
 #define ALD_OW_HEIGHT_MAX 320
 #define ALD_OW_WATER_LEVEL 0            /* sea/lake surface, world units */
 
-/* Chunked streaming: 4x4 chunks of 8x8 quads. */
+/* Chunked streaming: 10x10 chunks of 8x8 quads (81 shared verts per chunk). */
 #define ALD_OW_CHUNK_TILES 8
-#define ALD_OW_CHUNK_N (ALD_OW_TILE_N / ALD_OW_CHUNK_TILES)   /* 4 */
+#define ALD_OW_CHUNK_N (ALD_OW_TILE_N / ALD_OW_CHUNK_TILES)   /* 10 */
 
 /* Road network: half-width of a cobblestone tile-paint in world units.  With
- * 50-unit tiles, a line crossing the grid can miss the nearest tile centre by
- * up to ~35 units (half a cell diagonal), so 40 keeps roads continuous
- * instead of breaking them into disconnected dots. */
-#define ALD_OW_ROAD_HALF 40
+ * 20-unit tiles, a line crossing the grid misses the nearest tile centre by
+ * at most ~14 units (half a cell diagonal), so 16 keeps the 1-2 tile ribbons
+ * continuous instead of breaking them into disconnected dots. */
+#define ALD_OW_ROAD_HALF 16
 
 /* How far the eye may travel before the camera boom is pulled in. */
 #define ALD_OW_CAMERA_LIMIT (ALD_OW_HALF - 6)
@@ -126,14 +130,20 @@ const uint8_t *overworld_tile_biome(void);   /* TILE_N*TILE_N, AldOverworldBiome
 const uint8_t *overworld_tile_cell_col(void);/* TILE_N*TILE_N, atlas cell col */
 const uint8_t *overworld_tile_cell_row(void);/* TILE_N*TILE_N, atlas cell row */
 const uint8_t *overworld_tile_shade(void);   /* TILE_N*TILE_N, 0..255 */
+const uint8_t *overworld_chunk_water(void);  /* CHUNK_N*CHUNK_N, 1 if any water */
 
 /* Marker table (settlements then ruins, canonical order).  Valid after
  * overworld_bake(). */
 const AldOverworldMarker *overworld_markers(void);
 
 /* Height (world units) of the terrain surface at a 1.19.12 world position,
- * nearest-grid lookup.  Used to seat billboards and the player. */
+ * bilinearly interpolated from the baked grid.  Used to seat billboards and
+ * the player smoothly on the 20-unit terrain. */
 int32_t overworld_height_at(int32_t x_fixed, int32_t z_fixed);
+
+/* Non-zero when a whole-unit world position lies within `margin` units of a
+ * canonical road or ruin trail (used to keep foliage off the road). */
+int32_t overworld_road_near(int32_t world_x, int32_t world_z, int32_t margin);
 
 /* Atlas percentage (0..100) of a world position -- the same schematic scale
  * as the upstream towns.json coordinates. */
