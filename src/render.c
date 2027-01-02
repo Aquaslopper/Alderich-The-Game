@@ -17,9 +17,10 @@
 #include "generated/overworld_atlas.h"
 #include "generated/overworld_icons_atlas.h"
 #include "overworld.h"
+#include "world_atlas.h"
 
 #define OT_LENGTH 2048
-#define PACKET_WORDS 32768
+#define PACKET_WORDS 65536
 #define PACKET_BYTES (PACKET_WORDS * 4)
 #define NEAR_CLIP 40
 #define PROJECTION_DISTANCE 240                  /* GTE focal length (H) */
@@ -35,6 +36,14 @@
 #define FOG_SHIFT 3                              /* ramp spans 256 << 3 units */
 #define FOG_NEAR (FOG_FAR - (256 << FOG_SHIFT))
 #define FOG_MAX 220
+
+/* Grey Wind mist and near/far fog distances, driven per overworld region
+ * from testbuild's OW_REGION_FOG (scaled by ALD_TB_SCALE). */
+static int32_t mist_r = MIST_R;
+static int32_t mist_g = MIST_G;
+static int32_t mist_b = MIST_B;
+static int32_t fog_near = FOG_NEAR;
+static int32_t fog_cull_far = FOG_FAR;
 
 /* Mesh-level culling margins, in view-space units. */
 #define CULL_BEHIND 150
@@ -100,7 +109,9 @@ enum {
     MAT_IRON,
     MAT_CLOTH,
     MAT_ENV_STONE,      /* environment page: ashlar cell */
-    MAT_ENV_ARCH        /* environment page: arch trim cell */
+    MAT_ENV_ARCH,       /* environment page: arch trim cell */
+    MAT_OW_FOREST,      /* overworld page: forest foliage cell */
+    MAT_OW_ROCK         /* overworld page: rock/scree cell */
 };
 
 typedef struct {
@@ -228,25 +239,40 @@ static uint16_t icons_tpage;
 static uint16_t icons_clut;
 static uint32_t texture_words[(TEX_SIZE * TEX_SIZE) / 2];
 
-/* Overworld terrain: the 33x33 baked height grid becomes an SVECTOR mesh in
- * world units; per frame it is gathered chunk-by-chunk (9x9 verts each) and
- * projected with one GTE batch per chunk. */
-#define OW_VERTS (ALD_OW_GRID_N * ALD_OW_GRID_N)
+/* Overworld terrain: the 161x161 baked height grid (converted from
+ * testbuild/src/game/buildOverworld.ts at ALD_TB_SCALE) becomes an SVECTOR
+ * mesh; per frame each 17x17 chunk is projected in one GTE batch.  Water
+ * tiles use a separate flat y=0 vertex grid, matching the benchmark. */
 #define OW_CHUNK_VERTS ((ALD_OW_CHUNK_TILES + 1) * (ALD_OW_CHUNK_TILES + 1))
-static SVECTOR ow_verts[OW_VERTS];
 static SVECTOR ow_chunk_verts[OW_CHUNK_VERTS];
+static SVECTOR ow_flat_chunk_verts[OW_CHUNK_VERTS];
 static MeshStyle ow_biome_styles[ALD_OW_BIOME_ASH_BONE + 1];
 static uint32_t ow_sxy[OW_CHUNK_VERTS];
 static int32_t ow_sz[OW_CHUNK_VERTS];
+static uint32_t ow_flat_sxy[OW_CHUNK_VERTS];
+static int32_t ow_flat_sz[OW_CHUNK_VERTS];
+static uint8_t ow_chunk_water[ALD_OW_CHUNK_N * ALD_OW_CHUNK_N];
 
-static const AldMaterial materials[6] = {
+static const AldMaterial materials[8] = {
     { 0, 0, 63 },   /* MAT_COBBLE: weathered flagstone */
     { 1, 0, 63 },   /* MAT_ASHLAR: dark ashlar brick */
     { 2, 0, 31 },   /* MAT_IRON: hammered iron */
     { 2, 32, 31, 0 },   /* MAT_CLOTH: worn cloth */
     { 3, 128, 63, 0 },  /* MAT_ENV_STONE: environment ashlar */
-    { 3, 0, 63, 64 }    /* MAT_ENV_ARCH: environment arch trim */
+    { 3, 0, 63, 64 },   /* MAT_ENV_ARCH: environment arch trim */
+    { 6, 128, 63, 0 },  /* MAT_OW_FOREST: overworld atlas page */
+    { 6, 0, 63, 0 }     /* MAT_OW_ROCK: overworld atlas page */
 };
+
+static uint16_t mat_tpage(const AldMaterial *mat) {
+    return mat->texture >= 6 ? overworld_tpage :
+        texture_tpage[mat->texture];
+}
+
+static uint16_t mat_clut(const AldMaterial *mat) {
+    return mat->texture >= 6 ? overworld_clut :
+        texture_clut[mat->texture];
+}
 
 /* Quad corners: u is 0 or the material span, v is 0 or 63. */
 static const int32_t corner_u[4] = { 0, 1, 1, 0 };
@@ -767,8 +793,8 @@ static void fog_shade(
     int32_t g = (base_g * shade) >> 8;
     int32_t b = (base_b * shade) >> 8;
 
-    if (distance > FOG_NEAR) {
-        fog = (distance - FOG_NEAR) >> FOG_SHIFT;
+    if (distance > fog_near) {
+        fog = (distance - fog_near) >> FOG_SHIFT;
         if (fog > FOG_MAX) {
             fog = FOG_MAX;
         }
@@ -776,9 +802,9 @@ static void fog_shade(
             fog >>= 2;
         }
     }
-    r += ((MIST_R - r) * fog) >> 8;
-    g += ((MIST_G - g) * fog) >> 8;
-    b += ((MIST_B - b) * fog) >> 8;
+    r += ((mist_r - r) * fog) >> 8;
+    g += ((mist_g - g) * fog) >> 8;
+    b += ((mist_b - b) * fog) >> 8;
     *out_r = (uint8_t)ald_clamp(r, 0, 255);
     *out_g = (uint8_t)ald_clamp(g, 0, 255);
     *out_b = (uint8_t)ald_clamp(b, 0, 255);
@@ -885,8 +911,8 @@ static int32_t emit_triangle(
             polygon,
             tri->u[0], tri->v[0], tri->u[1], tri->v[1], tri->u[2], tri->v[2]
         );
-        polygon->tpage = texture_tpage[materials[style->material].texture];
-        polygon->clut = texture_clut[materials[style->material].texture];
+        polygon->tpage = mat_tpage(&materials[style->material]);
+        polygon->clut = mat_clut(&materials[style->material]);
     } else {
         POLY_F3 *polygon = (POLY_F3 *)allocate_primitive(
             context, ot_index, sizeof(POLY_F3)
@@ -998,8 +1024,8 @@ static int32_t emit_quad(
         );
         /* Procedural pages are 15-bit direct colour (clut 0); the environment
          * page is 4-bit and carries its own CLUT. */
-        polygon->tpage = texture_tpage[mat->texture];
-        polygon->clut = texture_clut[mat->texture];
+        polygon->tpage = mat_tpage(mat);
+        polygon->clut = mat_clut(mat);
     } else {
         POLY_F4 *polygon = (POLY_F4 *)allocate_primitive(
             context, ot_index, sizeof(POLY_F4)
@@ -2570,18 +2596,22 @@ static const uint8_t ow_biome_tint[ALD_OW_BIOME_ASH_BONE + 1][3] = {
 /* Builds the world-unit SVECTOR heightmap from the baked tables and the
  * per-biome styles.  Called once from render_init(), after overworld_bake(). */
 static void build_overworld(void) {
-    const int16_t *heights = overworld_heights();
+    const uint8_t *biome = overworld_tile_biome();
     int32_t i;
     int32_t j;
 
-    for (j = 0; j < ALD_OW_GRID_N; ++j) {
-        for (i = 0; i < ALD_OW_GRID_N; ++i) {
-            SVECTOR *vertex = &ow_verts[j * ALD_OW_GRID_N + i];
-            int32_t h = heights[j * ALD_OW_GRID_N + i];
-            vertex->vx = (int16_t)(-ALD_OW_HALF + i * ALD_OW_SPACING);
-            vertex->vy = (int16_t)(-h);
-            vertex->vz = (int16_t)(-ALD_OW_HALF + j * ALD_OW_SPACING);
-            vertex->pad = 0;
+    /* Chunk vertices are gathered straight from the baked int16 height grid
+     * at draw time, avoiding a 207 KB SVECTOR copy of the full 161x161 grid. */
+    memset(ow_chunk_water, 0, sizeof(ow_chunk_water));
+    for (j = 0; j < ALD_OW_TILE_N; ++j) {
+        for (i = 0; i < ALD_OW_TILE_N; ++i) {
+            int32_t b = biome[j * ALD_OW_TILE_N + i];
+            if (b == ALD_OW_BIOME_WATER_DEEP ||
+                b == ALD_OW_BIOME_WATER_SHALLOW ||
+                b == ALD_OW_BIOME_WATER_FOAM) {
+                ow_chunk_water[(j / ALD_OW_CHUNK_TILES) * ALD_OW_CHUNK_N +
+                               (i / ALD_OW_CHUNK_TILES)] = 1;
+            }
         }
     }
     for (i = 0; i <= ALD_OW_BIOME_ASH_BONE; ++i) {
@@ -2657,9 +2687,10 @@ static int32_t emit_terrain_tile(
     return 1;
 }
 
-/* Projects one 9x9 chunk (81 verts) in a single GTE batch, then emits its
- * 8x8 quads.  Chunks whose centre falls behind the camera or beyond the
- * Grey Wind fog are skipped entirely, transforms included. */
+/* Projects one 17x17 chunk (289 verts) in a single GTE batch, then emits its
+ * 16x16 quads.  Water tiles sample a parallel flat y=0 plane, matching the
+ * benchmark's flatWater quads, and chunks outside the region's Grey Wind fog
+ * are skipped entirely, transforms included. */
 static void draw_overworld_chunk(
     const RenderView *view, const AldGame *game, int32_t chunk_x, int32_t chunk_y
 ) {
@@ -2674,6 +2705,7 @@ static void draw_overworld_chunk(
     int32_t li;
     int32_t lj;
     int32_t k = 0;
+    int32_t chunk_radius = ALD_OW_SPACING * ALD_OW_CHUNK_TILES;   /* 1920 */
 
     centre.x = ALD_FX(-ALD_OW_HALF + (base_x + ALD_OW_CHUNK_TILES / 2) *
         ALD_OW_SPACING);
@@ -2681,23 +2713,38 @@ static void draw_overworld_chunk(
     centre.z = ALD_FX(-ALD_OW_HALF + (base_y + ALD_OW_CHUNK_TILES / 2) *
         ALD_OW_SPACING);
     view_offset(view, &centre, vc);
-    if (vc[2] < -CULL_BEHIND || vc[2] > FOG_FAR) {
+    if (vc[2] < -CULL_BEHIND - chunk_radius ||
+        vc[2] > fog_cull_far + chunk_radius) {
         return;
     }
-    /* Wide side frustum, plus the chunk half-diagonal (about 283 units)
-     * so no visible sliver of the chunk is dropped. */
-    if (ald_abs(vc[0]) > vc[2] + CULL_SIDE + 300) {
+    if (ald_abs(vc[0]) > vc[2] + CULL_SIDE + chunk_radius) {
         return;
     }
 
-    /* Gather the chunk's 9x9 vertices into a contiguous batch. */
-    for (lj = 0; lj <= ALD_OW_CHUNK_TILES; ++lj) {
-        for (li = 0; li <= ALD_OW_CHUNK_TILES; ++li) {
-            ow_chunk_verts[k++] =
-                ow_verts[(base_y + lj) * ALD_OW_GRID_N + base_x + li];
+    /* Gather both the terrain and flat y=0 water vertices for this chunk. */
+    {
+        const int16_t *heights = overworld_heights();
+        for (lj = 0; lj <= ALD_OW_CHUNK_TILES; ++lj) {
+            for (li = 0; li <= ALD_OW_CHUNK_TILES; ++li) {
+                int32_t gi = base_x + li;
+                int32_t gj = base_y + lj;
+                SVECTOR *vertex = &ow_chunk_verts[k];
+                SVECTOR *flat = &ow_flat_chunk_verts[k];
+                vertex->vx = (int16_t)(-ALD_OW_HALF + gi * ALD_OW_SPACING);
+                vertex->vy = (int16_t)(-heights[gj * ALD_OW_GRID_N + gi]);
+                vertex->vz = (int16_t)(-ALD_OW_HALF + gj * ALD_OW_SPACING);
+                vertex->pad = 0;
+                *flat = *vertex;
+                flat->vy = (int16_t)(-ALD_OW_WATER_LEVEL);
+                ++k;
+            }
         }
     }
     project_batch(ow_chunk_verts, OW_CHUNK_VERTS, 0, ow_sxy, ow_sz);
+    if (ow_chunk_water[chunk_y * ALD_OW_CHUNK_N + chunk_x]) {
+        project_batch(ow_flat_chunk_verts, OW_CHUNK_VERTS, 0,
+            ow_flat_sxy, ow_flat_sz);
+    }
 
     for (lj = 0; lj < ALD_OW_CHUNK_TILES; ++lj) {
         for (li = 0; li < ALD_OW_CHUNK_TILES; ++li) {
@@ -2711,9 +2758,18 @@ static void draw_overworld_chunk(
             int32_t cell_c = cell_col[tile];
             int32_t cell_r = cell_row[tile];
             int32_t tile_biome = biome[tile];
+            int32_t is_water = tile_biome == ALD_OW_BIOME_WATER_DEEP ||
+                tile_biome == ALD_OW_BIOME_WATER_SHALLOW ||
+                tile_biome == ALD_OW_BIOME_WATER_FOAM;
+            const uint32_t *tile_sxy = is_water ? ow_flat_sxy : ow_sxy;
+            const int32_t *tile_sz = is_water ? ow_flat_sz : ow_sz;
 
-            if (ow_sz[v00] < NEAR_CLIP || ow_sz[v10] < NEAR_CLIP ||
-                ow_sz[v01] < NEAR_CLIP || ow_sz[v11] < NEAR_CLIP) {
+            if (tile_sz[v00] < NEAR_CLIP || tile_sz[v10] < NEAR_CLIP ||
+                tile_sz[v01] < NEAR_CLIP || tile_sz[v11] < NEAR_CLIP) {
+                continue;
+            }
+            if (((tile_sz[v00] + tile_sz[v10] + tile_sz[v01] + tile_sz[v11]) >> 2)
+                > fog_cull_far) {
                 continue;
             }
             if (tile_biome == ALD_OW_BIOME_WATER_FOAM) {
@@ -2723,9 +2779,626 @@ static void draw_overworld_chunk(
                 cell_r = 1;
             }
             if (!emit_terrain_tile(
-                &ow_biome_styles[tile_biome], ow_sxy, ow_sz,
+                &ow_biome_styles[tile_biome], tile_sxy, tile_sz,
                 v00, v10, v01, v11, tile_shade[tile], cell_c, cell_r
             )) {
+                return;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Baked overworld props: faithful conversion of buildOverworld.ts           */
+/* ------------------------------------------------------------------------ */
+
+/* Deterministic LCG from buildOverworld.ts: seed = 41286;
+ * seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0.  The top 16 bits
+ * stand in for rnd() in [0, 1). */
+static uint32_t ow_prop_seed = 41286u;
+
+static int32_t ow_rnd_fp(void) {
+    ow_prop_seed = ow_prop_seed * 1664525u + 1013904223u;
+    return (int32_t)(ow_prop_seed >> 16);
+}
+
+#define OW_PROP_MAX_VERTS 16384
+#define OW_PROP_MAX_FACES 12288
+#define OW_PROP_CHUNKS (ALD_OW_CHUNK_N * ALD_OW_CHUNK_N)
+
+enum {
+    OPS_PLANKS = 0,     /* timber trunk / branch */
+    OPS_PINE,           /* forestA canopy */
+    OPS_DEAD,           /* Mournlands dead wood */
+    OPS_ROCK,           /* scree boulder */
+    OPS_ASHLAR,         /* settlement ashlar */
+    OPS_SLAB,           /* slate / stone roof */
+    OPS_FLAME,          /* Far Lantern flame */
+    OPS_COUNT
+};
+
+typedef struct {
+    int16_t v0;
+    int16_t v1;
+    int16_t v2;
+    int16_t v3;
+    uint8_t sides;
+    uint8_t shade;
+    uint8_t style;
+    uint8_t pad;
+} OwPropFace;
+
+typedef struct {
+    int16_t start_vert;
+    int16_t vert_count;
+    int16_t start_face;
+    int16_t face_count;
+    AldVec3 centre;
+    int32_t radius;
+} OwPropChunk;
+
+static SVECTOR ow_prop_verts[OW_PROP_MAX_VERTS];
+static OwPropFace ow_prop_faces[OW_PROP_MAX_FACES];
+static OwPropChunk ow_prop_chunks[OW_PROP_CHUNKS];
+static uint32_t ow_prop_sxy[OW_PROP_MAX_VERTS];
+static int32_t ow_prop_sz[OW_PROP_MAX_VERTS];
+static MeshStyle ow_prop_styles[OPS_COUNT];
+static int32_t ow_prop_vert_count;
+static int32_t ow_prop_face_count;
+static int32_t ow_prop_chunk_index;
+static int32_t ow_prop_min[3];
+static int32_t ow_prop_max[3];
+
+#define OW_PROP_MAX_ITEMS 768
+
+typedef struct {
+    int16_t cx;
+    int16_t cy;
+    uint8_t kind;       /* 0 pine, 1 dead, 2 scree boulder */
+    uint8_t pad;
+    int32_t wx;
+    int32_t wz;
+    int32_t ground;
+    int32_t param;      /* canopy height or boulder size, world units */
+} OwPropItem;
+
+static OwPropItem ow_prop_items[OW_PROP_MAX_ITEMS];
+static int32_t ow_prop_item_count;
+
+static void ow_prop_begin_chunk(int32_t cx, int32_t cy) {
+    int32_t a;
+    ow_prop_chunk_index = cy * ALD_OW_CHUNK_N + cx;
+    ow_prop_chunks[ow_prop_chunk_index].start_vert = (int16_t)ow_prop_vert_count;
+    ow_prop_chunks[ow_prop_chunk_index].start_face = (int16_t)ow_prop_face_count;
+    ow_prop_chunks[ow_prop_chunk_index].vert_count = 0;
+    ow_prop_chunks[ow_prop_chunk_index].face_count = 0;
+    for (a = 0; a < 3; ++a) {
+        ow_prop_min[a] = 32000;
+        ow_prop_max[a] = -32000;
+    }
+}
+
+static void ow_prop_end_chunk(void) {
+    OwPropChunk *chunk = &ow_prop_chunks[ow_prop_chunk_index];
+    int32_t vert_count = ow_prop_vert_count - chunk->start_vert;
+    int32_t centre[3];
+    int32_t radius = 0;
+    int32_t i;
+    int32_t a;
+
+    if (vert_count <= 0) {
+        return;
+    }
+    chunk->vert_count = (int16_t)vert_count;
+    chunk->face_count = (int16_t)(ow_prop_face_count - chunk->start_face);
+    for (a = 0; a < 3; ++a) {
+        centre[a] = (ow_prop_min[a] + ow_prop_max[a]) / 2;
+    }
+    chunk->centre.x = ALD_FX(centre[0]);
+    chunk->centre.y = ALD_FX(centre[1]);
+    chunk->centre.z = ALD_FX(centre[2]);
+    for (i = chunk->start_vert; i < ow_prop_vert_count; ++i) {
+        const SVECTOR *vertex = &ow_prop_verts[i];
+        int32_t coords[3];
+        int32_t dx;
+        int32_t dy;
+        int32_t dz;
+        int32_t d;
+        coords[0] = vertex->vx;
+        coords[1] = vertex->vy;
+        coords[2] = vertex->vz;
+        for (a = 0; a < 3; ++a) {
+            if (coords[a] < ow_prop_min[a]) {
+                ow_prop_min[a] = coords[a];
+            }
+            if (coords[a] > ow_prop_max[a]) {
+                ow_prop_max[a] = coords[a];
+            }
+        }
+        dx = vertex->vx - centre[0];
+        dy = vertex->vy - centre[1];
+        dz = vertex->vz - centre[2];
+        d = (int32_t)ald_isqrt((uint32_t)(dx * dx + dy * dy + dz * dz));
+        if (d > radius) {
+            radius = d;
+        }
+    }
+    chunk->radius = radius + 8;
+}
+
+/* Bakes one tapered 8-vertex prism standing on `ground_y` (world units,
+ * negative Y up).  Canopy cones use a small top half-width. */
+static void ow_prop_add_prism(
+    int32_t cx, int32_t ground_y, int32_t cz,
+    int32_t tx, int32_t tz, int32_t bx, int32_t bz, int32_t hy,
+    int32_t style
+) {
+    int32_t cy = ground_y - hy;
+    int32_t start;
+    int32_t i;
+    int32_t f;
+    int32_t coords[3];
+    int32_t a;
+
+    if (hy <= 0 ||
+        ow_prop_vert_count + 8 > OW_PROP_MAX_VERTS ||
+        ow_prop_face_count + 6 > OW_PROP_MAX_FACES) {
+        return;
+    }
+    start = ow_prop_vert_count;
+    ow_prop_verts[start + 0].vx = -tx; ow_prop_verts[start + 0].vy = -hy; ow_prop_verts[start + 0].vz = -tz;
+    ow_prop_verts[start + 1].vx =  tx; ow_prop_verts[start + 1].vy = -hy; ow_prop_verts[start + 1].vz = -tz;
+    ow_prop_verts[start + 2].vx =  bx; ow_prop_verts[start + 2].vy =  hy; ow_prop_verts[start + 2].vz = -bz;
+    ow_prop_verts[start + 3].vx = -bx; ow_prop_verts[start + 3].vy =  hy; ow_prop_verts[start + 3].vz = -bz;
+    ow_prop_verts[start + 4].vx = -tx; ow_prop_verts[start + 4].vy = -hy; ow_prop_verts[start + 4].vz =  tz;
+    ow_prop_verts[start + 5].vx =  tx; ow_prop_verts[start + 5].vy = -hy; ow_prop_verts[start + 5].vz =  tz;
+    ow_prop_verts[start + 6].vx =  bx; ow_prop_verts[start + 6].vy =  hy; ow_prop_verts[start + 6].vz =  bz;
+    ow_prop_verts[start + 7].vx = -bx; ow_prop_verts[start + 7].vy =  hy; ow_prop_verts[start + 7].vz =  bz;
+    for (i = 0; i < 8; ++i) {
+        ow_prop_verts[start + i].pad = 0;
+        ow_prop_verts[start + i].vx = (int16_t)(ow_prop_verts[start + i].vx + cx);
+        ow_prop_verts[start + i].vy = (int16_t)(ow_prop_verts[start + i].vy + cy);
+        ow_prop_verts[start + i].vz = (int16_t)(ow_prop_verts[start + i].vz + cz);
+        coords[0] = ow_prop_verts[start + i].vx;
+        coords[1] = ow_prop_verts[start + i].vy;
+        coords[2] = ow_prop_verts[start + i].vz;
+        for (a = 0; a < 3; ++a) {
+            if (coords[a] < ow_prop_min[a]) {
+                ow_prop_min[a] = coords[a];
+            }
+            if (coords[a] > ow_prop_max[a]) {
+                ow_prop_max[a] = coords[a];
+            }
+        }
+    }
+    ow_prop_vert_count += 8;
+    for (f = 0; f < 6; ++f) {
+        OwPropFace *face = &ow_prop_faces[ow_prop_face_count++];
+        face->v0 = (int16_t)(start + box_faces[f].v0);
+        face->v1 = (int16_t)(start + box_faces[f].v1);
+        face->v2 = (int16_t)(start + box_faces[f].v2);
+        face->v3 = (int16_t)(start + box_faces[f].v3);
+        face->sides = box_faces[f].sides;
+        face->shade = box_faces[f].shade;
+        face->style = (uint8_t)style;
+        face->pad = 0;
+    }
+}
+
+/* Converts a benchmark unit (1/1024 tb) to a PS1 world unit. */
+static int32_t tb_to_world(int32_t tb_fp) {
+    return (int32_t)(((int64_t)tb_fp * ALD_TB_SCALE) / 1024);
+}
+
+static int32_t ow_prop_height(int32_t tb_x_fp, int32_t tb_z_fp) {
+    return tb_to_world(overworld_tb_height(tb_x_fp, tb_z_fp));
+}
+
+static int32_t ow_prop_near_marker(int32_t wx, int32_t wz, int32_t radius_tb) {
+    const AldOverworldMarker *markers = overworld_markers();
+    int32_t i;
+    int64_t limit = (int64_t)radius_tb * radius_tb * ALD_TB_SCALE * ALD_TB_SCALE / 1024 / 1024;
+
+    for (i = 0; i < ALD_OW_MARKER_COUNT; ++i) {
+        int64_t dx = wx - markers[i].world_x;
+        int64_t dz = wz - markers[i].world_z;
+        if (dx * dx + dz * dz < limit) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* One gothic arch gate at a ruin marker (testbuild buildGothicGate). */
+static void ow_prop_add_gate(int32_t wx, int32_t wz, int32_t ground) {
+    int32_t s = ALD_TB_SCALE;
+    ow_prop_add_prism(wx - 7 * s, -ground, wz, 1 * s, 1 * s, 2 * s, 2 * s, 11 * s, OPS_ASHLAR);
+    ow_prop_add_prism(wx + 7 * s, -ground, wz, 1 * s, 1 * s, 2 * s, 2 * s, 11 * s, OPS_ASHLAR);
+    ow_prop_add_prism(wx, -ground - 11 * s, wz, 9 * s, 2 * s, 9 * s, 2 * s, 2 * s, OPS_ASHLAR);
+    ow_prop_add_prism(wx, -ground - 13 * s, wz, 1 * s, 2 * s, 11 * s, 2 * s, 2 * s, OPS_SLAB);
+    ow_prop_add_prism(wx - 8 * s, -ground, wz + 7 * s, 1 * s, 1 * s, 1 * s, 1 * s, 2 * s, OPS_ASHLAR);
+    ow_prop_add_prism(wx + 8 * s, -ground, wz + 7 * s, 1 * s, 1 * s, 1 * s, 1 * s, 2 * s, OPS_ASHLAR);
+    ow_prop_add_prism(wx - 8 * s, -ground - 2 * s, wz + 7 * s, 0, 0, 1 * s, 1 * s, 3 * s, OPS_FLAME);
+    ow_prop_add_prism(wx + 8 * s, -ground - 2 * s, wz + 7 * s, 0, 0, 1 * s, 1 * s, 3 * s, OPS_FLAME);
+}
+
+static void ow_prop_add_cottage(
+    int32_t wx, int32_t wz, int32_t ground, int32_t w_tb,
+    int32_t h_tb, int32_t d_tb, int32_t roof_h_tb
+) {
+    int32_t s = ALD_TB_SCALE;
+    ow_prop_add_prism(wx, -ground, wz,
+        w_tb * s / 2, d_tb * s / 2, w_tb * s / 2, d_tb * s / 2,
+        h_tb * s, OPS_ASHLAR);
+    ow_prop_add_prism(wx, -ground - h_tb * s, wz,
+        0, 0, (w_tb + 1) * s / 2, (d_tb + 1) * s / 2,
+        roof_h_tb * s, OPS_SLAB);
+}
+
+static int32_t ow_prop_chunk_of(int32_t world_fixed) {
+    int32_t c = (world_fixed + ALD_OW_HALF) / (ALD_OW_SPACING * ALD_OW_CHUNK_TILES);
+    return c < 0 ? 0 : (c >= ALD_OW_CHUNK_N ? ALD_OW_CHUNK_N - 1 : c);
+}
+
+/* Settlements, ruin gates and way-shrines whose anchor falls in chunk (cx, cy).
+ * Called from inside the chunk loop so each chunk stays one contiguous range. */
+static void ow_prop_bake_structures(int32_t cx, int32_t cy) {
+    const AldOverworldMarker *markers = overworld_markers();
+    const AlderichWorldSettlement *settlements = alderich_world_settlement_at_index(0);
+    int32_t s = ALD_TB_SCALE;
+    int32_t i;
+
+    /* Settlements at exact canonical coordinates, one architecture per type. */
+    for (i = 0; i < 15; ++i) {
+        const AlderichWorldSettlement *t = &settlements[i];
+        int32_t wx = (t->atlas_x - 50) * ALD_OW_ATLAS_SCALE;
+        int32_t wz = (t->atlas_y - 50) * ALD_OW_ATLAS_SCALE;
+        int32_t ground = ow_prop_height(
+            (t->atlas_x - 50) * 12 * 1024, (t->atlas_y - 50) * 12 * 1024);
+
+        if (ow_prop_chunk_of(wx) != cx || ow_prop_chunk_of(wz) != cy) {
+            continue;
+        }
+        if (strcmp(t->kind, "capital") == 0) {
+            ow_prop_add_prism(wx, -ground, wz, 14 * s, 12 * s, 14 * s, 12 * s, 11 * s, OPS_ASHLAR);
+            ow_prop_add_prism(wx, -ground - 11 * s, wz, 0, 0, 14 * s, 12 * s, 6 * s, OPS_SLAB);
+            {
+                int32_t tx;
+                int32_t tz;
+                for (tz = -1; tz <= 1; tz += 2) {
+                    for (tx = -1; tx <= 1; tx += 2) {
+                        ow_prop_add_prism(wx + tx * 85 * s / 10, -ground,
+                            wz + tz * 75 * s / 10,
+                            26 * s / 10, 26 * s / 10, 32 * s / 10, 32 * s / 10,
+                            15 * s, OPS_ASHLAR);
+                        ow_prop_add_prism(wx + tx * 85 * s / 10,
+                            -ground - 15 * s, wz + tz * 75 * s / 10,
+                            0, 0, 35 * s / 10, 35 * s / 10, 75 * s / 10,
+                            OPS_SLAB);
+                    }
+                }
+            }
+        } else if (strcmp(t->kind, "stronghold") == 0) {
+            ow_prop_add_prism(wx, -ground, wz, 16 * s, 14 * s, 16 * s, 14 * s, 13 * s, OPS_ASHLAR);
+            ow_prop_add_prism(wx, -ground - 13 * s, wz, 0, 0, 16 * s, 14 * s, 7 * s, OPS_SLAB);
+            ow_prop_add_prism(wx - 10 * s, -ground, wz, 38 * s / 10, 38 * s / 10,
+                42 * s / 10, 42 * s / 10, 18 * s, OPS_ASHLAR);
+            ow_prop_add_prism(wx + 10 * s, -ground, wz, 38 * s / 10, 38 * s / 10,
+                42 * s / 10, 42 * s / 10, 18 * s, OPS_ASHLAR);
+        } else if (strcmp(t->kind, "port") == 0 || strcmp(t->kind, "quay") == 0) {
+            ow_prop_add_cottage(wx - 8 * s, wz - 3 * s, ground, 7, 8, 5, 4);
+            ow_prop_add_cottage(wx + 8 * s, wz - 3 * s, ground, 7, 8, 5, 4);
+            ow_prop_add_prism(wx, -ground, wz - 9 * s, 24 * s / 10, 24 * s / 10,
+                36 * s / 10, 36 * s / 10, 20 * s, OPS_ASHLAR);
+            ow_prop_add_prism(wx, -ground - 20 * s, wz - 9 * s, 0, 0,
+                32 * s / 10, 32 * s / 10, 45 * s / 10, OPS_SLAB);
+            ow_prop_add_prism(wx, -ground - 21 * s, wz - 9 * s, 0, 0,
+                8 * s / 10, 8 * s / 10, 3 * s, OPS_FLAME);
+        } else {
+            ow_prop_add_cottage(wx - 8 * s, wz - 4 * s, ground, 7, 7, 5, 4);
+            ow_prop_add_cottage(wx + 8 * s, wz - 4 * s, ground, 7, 7, 5, 4);
+            ow_prop_add_cottage(wx, wz - 12 * s, ground, 7, 7, 5, 4);
+            ow_prop_add_prism(wx, -ground, wz + 3 * s, 32 * s / 10, 32 * s / 10,
+                32 * s / 10, 32 * s / 10, 11 * s, OPS_ASHLAR);
+            ow_prop_add_prism(wx, -ground - 11 * s, wz + 3 * s, 0, 0,
+                28 * s / 10, 28 * s / 10, 4 * s, OPS_SLAB);
+        }
+    }
+
+    /* Seven ruin gates at the authored ruin anchors. */
+    for (i = ALD_OW_SETTLEMENT_COUNT; i < ALD_OW_MARKER_COUNT; ++i) {
+        int32_t wx = markers[i].world_x;
+        int32_t wz = markers[i].world_z;
+        int32_t ground = ow_prop_height(
+            (markers[i].atlas_x - 50) * 12 * 1024,
+            (markers[i].atlas_y - 50) * 12 * 1024);
+        if (ow_prop_chunk_of(wx) != cx || ow_prop_chunk_of(wz) != cy) {
+            continue;
+        }
+        ow_prop_add_gate(wx, wz, ground);
+        if (i == ALD_OW_SETTLEMENT_COUNT || i == ALD_OW_SETTLEMENT_COUNT + 4) {
+            int32_t k;
+            for (k = 0; k < 7; ++k) {
+                int32_t ang = (k * 4096) / 7;
+                int32_t sx = (int32_t)(isin(ang) * 22 * s >> 12);
+                int32_t sz = (int32_t)(icos(ang) * 22 * s >> 12);
+                ow_prop_add_prism(wx + sx, -ground, wz + sz,
+                    11 * s / 10, 8 * s / 10, 11 * s / 10, 8 * s / 10,
+                    13 * s / 10, OPS_ASHLAR);
+            }
+        }
+    }
+
+    /* Roadside Far Lantern way-shrines. */
+    {
+        static const struct { int16_t ax; int16_t az; } way_lights[4] = {
+            { 46, 50 }, { 49, 65 }, { 47, 76 }, { 62, 36 }
+        };
+        for (i = 0; i < 4; ++i) {
+            int32_t wx = (way_lights[i].ax - 50) * ALD_OW_ATLAS_SCALE + 11 * s;
+            int32_t wz = (way_lights[i].az - 50) * ALD_OW_ATLAS_SCALE;
+            int32_t ground = ow_prop_height(
+                (way_lights[i].ax - 50) * 12 * 1024,
+                (way_lights[i].az - 50) * 12 * 1024);
+            if (ow_prop_chunk_of(wx) != cx || ow_prop_chunk_of(wz) != cy) {
+                continue;
+            }
+            ow_prop_add_prism(wx, -ground, wz, 5 * s / 10, 5 * s / 10,
+                6 * s / 10, 6 * s / 10, 10 * s, OPS_ASHLAR);
+            ow_prop_add_prism(wx, -ground - 10 * s, wz, 0, 0,
+                7 * s / 10, 7 * s / 10, 3 * s, OPS_FLAME);
+        }
+    }
+}
+
+/* Bakes the benchmark's 2400 trees + 380 boulders, settlement landmarks,
+ * 7 ruin gates and 4 roadside Far Lantern shrines once at boot, grouped by
+ * the same 10x10 chunks as the terrain. */
+static void build_overworld_props(void) {
+    const AldOverworldMarker *markers = overworld_markers();
+    const AlderichWorldSettlement *settlements = alderich_world_settlement_at_index(0);
+    int32_t cx;
+    int32_t cy;
+    int32_t i;
+    int32_t s = ALD_TB_SCALE;
+
+    ow_prop_styles[OPS_PLANKS] = make_style(MAT_ENV_STONE, 110, 86, 68, 0, BIAS_NONE);
+    ow_prop_styles[OPS_PINE] = make_style(MAT_OW_FOREST, 140, 165, 130, 0, BIAS_NONE);
+    ow_prop_styles[OPS_DEAD] = make_style(MAT_ENV_STONE, 92, 82, 78, 0, BIAS_NONE);
+    ow_prop_styles[OPS_ROCK] = make_style(MAT_OW_ROCK, 132, 130, 128, 0, BIAS_NONE);
+    ow_prop_styles[OPS_ASHLAR] = make_style(MAT_ENV_STONE, 150, 146, 142, 0, BIAS_NONE);
+    ow_prop_styles[OPS_SLAB] = make_style(MAT_OW_ROCK, 112, 118, 130, 0, BIAS_NONE);
+    ow_prop_styles[OPS_FLAME] = GLOW(255, 196, 108);
+    ow_prop_vert_count = 0;
+    ow_prop_face_count = 0;
+
+    /* Single deterministic RNG stream over all 2400 trees + 380 boulders,
+     * exactly as in buildOverworld.ts, bucketed into terrain chunks afterwards. */
+    ow_prop_seed = 41286u;
+    ow_prop_item_count = 0;
+    for (i = 0; i < 2400; ++i) {
+        int32_t r1 = ow_rnd_fp();
+        int32_t r2 = ow_rnd_fp();
+        int32_t tb_x = (int32_t)(((int64_t)(r1 - 32768) * 1220 * 1024) / 65536);
+        int32_t tb_z = (int32_t)(((int64_t)(r2 - 32768) * 1220 * 1024) / 65536);
+        int32_t wx = tb_to_world(tb_x);
+        int32_t wz = tb_to_world(tb_z);
+        int32_t ax = tb_x / 12 + 50 * 1024;
+        int32_t az = tb_z / 12 + 50 * 1024;
+        int32_t h_tb = overworld_tb_height(tb_x, tb_z);
+        int32_t ground = tb_to_world(h_tb);
+        int32_t in_forest = ax > 68 * 1024 && ax < 95 * 1024 &&
+                            az > 32 * 1024 && az < 64 * 1024;
+        int32_t in_mourn = az > 75264;
+        int32_t in_mount = ax > 57 * 1024 && az < 32 * 1024;
+        int32_t keep;
+        int32_t r3;
+        int32_t r4;
+        int32_t th;
+        int32_t item_cx;
+        int32_t item_cy;
+
+        if (h_tb < 2253 ||                              /* h < 2.2 */
+            overworld_tb_road_distance(ALD_FX(wx), ALD_FX(wz)) < 10752 ||
+            ow_prop_near_marker(wx, wz, 44 * 1024)) {
+            continue;
+        }
+        if (in_mount && h_tb > 16 * 1024) {
+            continue;
+        }
+        keep = in_forest ? 60293 : in_mourn ? 15729 : 11141;
+        r3 = ow_rnd_fp();
+        if (r3 >= keep) {
+            continue;
+        }
+        r4 = ow_rnd_fp();
+        th = in_mourn ? (int32_t)(5.5 * 1024) +
+                        (int32_t)(((int64_t)r4 * 4 * 1024) / 65536)
+                      : (int32_t)(6.5 * 1024) +
+                        (int32_t)(((int64_t)r4 * 6.5 * 1024) / 65536);
+        item_cx = (wx + ALD_OW_HALF) / (ALD_OW_SPACING * ALD_OW_CHUNK_TILES);
+        item_cy = (wz + ALD_OW_HALF) / (ALD_OW_SPACING * ALD_OW_CHUNK_TILES);
+        if (item_cx < 0 || item_cx >= ALD_OW_CHUNK_N ||
+            item_cy < 0 || item_cy >= ALD_OW_CHUNK_N ||
+            ow_prop_item_count >= OW_PROP_MAX_ITEMS) {
+            continue;
+        }
+        ow_prop_items[ow_prop_item_count].cx = (int16_t)item_cx;
+        ow_prop_items[ow_prop_item_count].cy = (int16_t)item_cy;
+        ow_prop_items[ow_prop_item_count].kind = (uint8_t)(in_mourn ? 1 : 0);
+        ow_prop_items[ow_prop_item_count].pad = 0;
+        ow_prop_items[ow_prop_item_count].wx = wx;
+        ow_prop_items[ow_prop_item_count].wz = wz;
+        ow_prop_items[ow_prop_item_count].ground = ground;
+        ow_prop_items[ow_prop_item_count].param = tb_to_world(th);
+        ++ow_prop_item_count;
+    }
+
+    for (i = 0; i < 380; ++i) {
+        int32_t r1 = ow_rnd_fp();
+        int32_t r2 = ow_rnd_fp();
+        int32_t tb_x = (int32_t)(((int64_t)(r1 - 32768) * 1200 * 1024) / 65536);
+        int32_t tb_z = (int32_t)(((int64_t)(r2 - 32768) * 1200 * 1024) / 65536);
+        int32_t wx = tb_to_world(tb_x);
+        int32_t wz = tb_to_world(tb_z);
+        int32_t ax = tb_x / 12 + 50 * 1024;
+        int32_t az = tb_z / 12 + 50 * 1024;
+        int32_t h_tb = overworld_tb_height(tb_x, tb_z);
+        int32_t ground = tb_to_world(h_tb);
+        int32_t r3;
+        int32_t r4;
+        int32_t size;
+        int32_t item_cx;
+        int32_t item_cy;
+
+        if (h_tb < 1844 ||                              /* h < 1.8 */
+            overworld_tb_road_distance(ALD_FX(wx), ALD_FX(wz)) < 8704 ||
+            ow_prop_near_marker(wx, wz, 36 * 1024)) {
+            continue;
+        }
+        if (ax < 56 * 1024 && az > 30 * 1024) {
+            r3 = ow_rnd_fp();
+            if (r3 < 45875) {                           /* 0.7 */
+                continue;
+            }
+        }
+        /* s = 1.6 + rnd() * 3.2 (benchmark units), then yaw: rnd() * 3.14. */
+        r4 = ow_rnd_fp();
+        size = (int32_t)(1.6 * 1024) +
+               (int32_t)(((int64_t)r4 * 3.2 * 1024) / 65536);
+        (void)ow_rnd_fp();
+        item_cx = (wx + ALD_OW_HALF) / (ALD_OW_SPACING * ALD_OW_CHUNK_TILES);
+        item_cy = (wz + ALD_OW_HALF) / (ALD_OW_SPACING * ALD_OW_CHUNK_TILES);
+        if (item_cx < 0 || item_cx >= ALD_OW_CHUNK_N ||
+            item_cy < 0 || item_cy >= ALD_OW_CHUNK_N ||
+            ow_prop_item_count >= OW_PROP_MAX_ITEMS) {
+            continue;
+        }
+        ow_prop_items[ow_prop_item_count].cx = (int16_t)item_cx;
+        ow_prop_items[ow_prop_item_count].cy = (int16_t)item_cy;
+        ow_prop_items[ow_prop_item_count].kind = 2;
+        ow_prop_items[ow_prop_item_count].pad = 0;
+        ow_prop_items[ow_prop_item_count].wx = wx;
+        ow_prop_items[ow_prop_item_count].wz = wz;
+        ow_prop_items[ow_prop_item_count].ground = ground;
+        ow_prop_items[ow_prop_item_count].param = tb_to_world(size);
+        ++ow_prop_item_count;
+    }
+
+    for (cy = 0; cy < ALD_OW_CHUNK_N; ++cy) {
+        for (cx = 0; cx < ALD_OW_CHUNK_N; ++cx) {
+            ow_prop_begin_chunk(cx, cy);
+            for (i = 0; i < ow_prop_item_count; ++i) {
+                const OwPropItem *item = &ow_prop_items[i];
+                if (item->cx != cx || item->cy != cy) {
+                    continue;
+                }
+                if (item->kind == 2) {
+                    int32_t size_c = item->param;
+                    ow_prop_add_prism(item->wx, -item->ground + s / 2, item->wz,
+                        size_c / 2, size_c * 9 / 20,
+                        size_c / 2, size_c * 9 / 20, size_c * 8 / 10, OPS_ROCK);
+                } else if (item->kind == 1) {
+                    int32_t th_c = item->param;
+                    ow_prop_add_prism(item->wx, -item->ground + s / 2, item->wz,
+                        8 * s / 10, 8 * s / 10, 11 * s / 10, 11 * s / 10,
+                        th_c, OPS_DEAD);
+                    ow_prop_add_prism(item->wx + 12 * s / 10,
+                        -item->ground - th_c * 6 / 10 - 3 * s / 10, item->wz,
+                        26 * s / 10, 3 * s / 10, 26 * s / 10, 3 * s / 10,
+                        3 * s / 10, OPS_DEAD);
+                    ow_prop_add_prism(item->wx - 10 * s / 10,
+                        -item->ground - th_c * 8 / 10 - 3 * s / 10,
+                        item->wz + 5 * s / 10,
+                        3 * s / 10, 24 * s / 10, 3 * s / 10, 24 * s / 10,
+                        3 * s / 10, OPS_DEAD);
+                } else {
+                    int32_t th_c = item->param;
+                    ow_prop_add_prism(item->wx, -item->ground + s / 2, item->wz,
+                        7 * s / 10, 7 * s / 10, 7 * s / 10, 7 * s / 10,
+                        th_c * 55 / 100, OPS_PLANKS);
+                    ow_prop_add_prism(item->wx, -item->ground - th_c * 68 / 100, item->wz,
+                        3 * s / 10, 3 * s / 10, 27 * s / 10, 27 * s / 10,
+                        th_c * 62 / 100, OPS_PINE);
+                    ow_prop_add_prism(item->wx, -item->ground - th_c * 112 / 100, item->wz,
+                        1 * s / 10, 1 * s / 10, 19 * s / 10, 19 * s / 10,
+                        th_c * 50 / 100, OPS_PINE);
+                }
+            }
+            ow_prop_bake_structures(cx, cy);
+            ow_prop_end_chunk();
+        }
+    }
+}
+
+/* Per-frame prop render: frustum/fog cull each baked chunk's bounding sphere,
+ * project its vertices in one gte_rtpt batch, then emit its faces. */
+static void draw_overworld_props(const RenderView *view) {
+    MATRIX mv;
+    int32_t chunk_index;
+
+    make_view_matrix(view, &mv);
+    for (chunk_index = 0; chunk_index < OW_PROP_CHUNKS; ++chunk_index) {
+        const OwPropChunk *chunk = &ow_prop_chunks[chunk_index];
+        int32_t centre[3];
+        int32_t face_index;
+
+        if (chunk->vert_count == 0) {
+            continue;
+        }
+        view_offset(view, &chunk->centre, centre);
+        if (centre[2] < -CULL_BEHIND - chunk->radius ||
+            centre[2] > fog_cull_far + chunk->radius ||
+            ald_abs(centre[0]) > centre[2] + CULL_SIDE + chunk->radius) {
+            continue;
+        }
+        gte_SetRotMatrix(&mv);
+        gte_SetTransMatrix(&mv);
+        project_batch(&ow_prop_verts[chunk->start_vert], chunk->vert_count,
+            chunk->start_vert, ow_prop_sxy, ow_prop_sz);
+
+        for (face_index = 0; face_index < chunk->face_count; ++face_index) {
+            const OwPropFace *face =
+                &ow_prop_faces[chunk->start_face + face_index];
+            const MeshStyle *style = &ow_prop_styles[face->style];
+            const AldMaterial *mat = &materials[style->material];
+            int32_t indices[4];
+            int32_t count = face->sides == 3 ? 3 : 4;
+            int32_t in_front = 0;
+            int32_t j;
+            int32_t ok = 1;
+
+            indices[0] = face->v0;
+            indices[1] = face->v1;
+            indices[2] = face->v2;
+            indices[3] = face->v3;
+            for (j = 0; j < count; ++j) {
+                if (ow_prop_sz[indices[j]] >= NEAR_CLIP) {
+                    ++in_front;
+                }
+            }
+            if (in_front == count) {
+                if (count == 4) {
+                    ok = emit_projected_quad(
+                        style, 0, mat, ow_prop_sxy, ow_prop_sz,
+                        indices[0], indices[1], indices[2], indices[3],
+                        face->shade
+                    );
+                } else {
+                    ok = emit_projected_triangle(
+                        style, 0, mat, ow_prop_sxy, ow_prop_sz,
+                        indices, 0, 1, 2, face->shade
+                    );
+                }
+            } else if (in_front > 0) {
+                ok = emit_clipped_face(
+                    style, 0, mat, &mv, ow_prop_verts, indices, count,
+                    face->shade
+                );
+            } else {
+                continue;
+            }
+            if (!ok) {
                 return;
             }
         }
@@ -2782,11 +3455,54 @@ static void draw_overworld_markers(const RenderView *view) {
     }
 }
 
+/* testbuild OW_REGION_FOG: hex mist and near/far in benchmark units, scaled
+ * into the PS1 engine's world units by ALD_TB_SCALE. */
+static const struct {
+    const char *name;
+    uint8_t mist[3];
+    int32_t near;
+    int32_t far;
+} OW_REGION_FOG[] = {
+    { "Crownlands",      { 30, 37, 51 }, 40, 195 },
+    { "Stormreach",      { 31, 47, 64 }, 36, 185 },
+    { "Ashen Marches",   { 44, 36, 40 }, 34, 175 },
+    { "Thornwood",       { 23, 40, 35 }, 24, 135 },
+    { "Lake Mirrormere", { 31, 51, 64 }, 30, 160 },
+    { "Mournlands",      { 40, 39, 51 }, 20, 110 }
+};
+#define OW_REGION_FOG_COUNT (int32_t)(sizeof(OW_REGION_FOG) / sizeof(OW_REGION_FOG[0]))
+
+static void update_overworld_fog(const AldGame *game) {
+    const char *region = overworld_region_near(
+        game->player.position.x, game->player.position.z);
+    int32_t i;
+
+    mist_r = MIST_R;
+    mist_g = MIST_G;
+    mist_b = MIST_B;
+    fog_near = FOG_NEAR;
+    fog_cull_far = FOG_FAR;
+    for (i = 0; i < OW_REGION_FOG_COUNT; ++i) {
+        if (strncmp(region, OW_REGION_FOG[i].name,
+                    (size_t)strlen(OW_REGION_FOG[i].name)) == 0) {
+            mist_r = OW_REGION_FOG[i].mist[0];
+            mist_g = OW_REGION_FOG[i].mist[1];
+            mist_b = OW_REGION_FOG[i].mist[2];
+            fog_near = OW_REGION_FOG[i].near * ALD_TB_SCALE;
+            fog_cull_far = OW_REGION_FOG[i].far * ALD_TB_SCALE;
+            break;
+        }
+    }
+    setRGB0(&renderer.buffers[renderer.active].draw,
+        (uint8_t)mist_r, (uint8_t)mist_g, (uint8_t)mist_b);
+}
+
 static void draw_overworld(const RenderView *view, const AldGame *game) {
     MATRIX mv;
     int32_t chunk_x;
     int32_t chunk_y;
 
+    update_overworld_fog(game);
     make_view_matrix(view, &mv);
     gte_SetRotMatrix(&mv);
     gte_SetTransMatrix(&mv);
@@ -2796,6 +3512,7 @@ static void draw_overworld(const RenderView *view, const AldGame *game) {
             draw_overworld_chunk(view, game, chunk_x, chunk_y);
         }
     }
+    draw_overworld_props(view);
     draw_overworld_markers(view);
 }
 
@@ -3092,9 +3809,10 @@ static void render_map_overlay(const AldGame *game) {
     RenderContext *context = &renderer;
     const AldOverworldMarker *markers = overworld_markers();
     const uint8_t *biome = overworld_tile_biome();
-    int32_t map_x = 88;
+    int32_t map_x = 80;
     int32_t map_y = 40;
-    int32_t map_px = ALD_OW_TILE_N * 4;      /* 128x128 */
+    int32_t map_cell = 1;
+    int32_t map_px = ALD_OW_TILE_N * map_cell;      /* 160x160 */
     int32_t atlas_x = 50;
     int32_t atlas_y = 50;
     int32_t row;
@@ -3121,8 +3839,9 @@ static void render_map_overlay(const AldGame *game) {
                    biome[row * ALD_OW_TILE_N + col] == value) {
                 ++col;
             }
-            draw_tile(context, map_x + start * 4, map_y + row * 4,
-                (col - start) * 4, 4, HUD_FILL_SLOT,
+            draw_tile(context, map_x + start * map_cell,
+                map_y + row * map_cell,
+                (col - start) * map_cell, map_cell, HUD_FILL_SLOT,
                 ow_map_color[value][0], ow_map_color[value][1],
                 ow_map_color[value][2]);
         }
@@ -3428,6 +4147,7 @@ void render_init(void) {
     build_static_courtyard();
     overworld_bake();
     build_overworld();
+    build_overworld_props();
 
     /* HBlank scanline profiler: Root Counter 1 counts scanlines, target
      * 0xFFFF (never reached: it is reset every frame), IRQ mode.  Started
@@ -3460,6 +4180,12 @@ void render_draw(const AldGame *game) {
         flip_buffers();
         return;
     }
+    mist_r = MIST_R;
+    mist_g = MIST_G;
+    mist_b = MIST_B;
+    fog_near = FOG_NEAR;
+    fog_cull_far = FOG_FAR;
+    setRGB0(&renderer.buffers[renderer.active].draw, MIST_R, MIST_G, MIST_B);
     draw_courtyard(&view, game);
     draw_shadow(&view, &game->player.position, 34);
     if (game->enemy.state != ALD_ACTOR_DEAD) {
